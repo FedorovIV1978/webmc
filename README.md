@@ -15,6 +15,7 @@
   - `Сервисы` — список systemd-юнитов, статус, start/stop/restart
   - `Мониторинг` — load, память, диски, топ CPU/MEM, сеть
   - `Логи` — `journalctl` с фильтром по юниту и подстроке
+- **Поддержка Windows через встроенного агента**: исходящее WSS + mTLS, автопереподключение при пропадании интернета, PowerShell-консоль, копирование файлов, сервисы/мониторинг/логи.
 - **Журнал аудита** выполненных команд и действий (SQLite).
 
 ## Стек
@@ -51,6 +52,32 @@ nginx -t && systemctl reload nginx
 Клиентский сертификат для браузера: `certs/client-win.p12` (пароль задаётся при генерации).
 Импорт в ОС/браузер → открыть `https://cons.example.ru` → выбрать сертификат.
 
+## Windows-агент (при нестабильном интернете)
+
+Агент **сам подключается наружу** к `wss://<домен>:9443/agent/ws` по mTLS, не требует открытых портов и не использует сторонние бинарники — компилируется встроенным `csc.exe` и ставится как Windows-служба с автоперезапуском. При потере сети переподключается с backoff 3→30 с.
+
+На сервере:
+
+```bash
+# выпустить сертификат агента из того же CA
+bash deploy/gen-agent-cert.sh pc
+# включить nginx-сайт для агентов (TCP 9443) и перезапустить backend
+ln -sf /opt/mc-web/deploy/nginx-agent.conf /etc/nginx/sites-enabled/mc-web-agent.conf
+nginx -t && systemctl reload nginx && systemctl restart mc-web
+```
+
+На Windows (от имени администратора, в папке с `agent/`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 `
+  -ServerUrl wss://cons.example.ru:9443/agent/ws `
+  -AgentId pc -CertPfx C:\Temp\agent-pc.win.p12 -CertPass 'пароль'
+```
+
+После подключения сервер `win:<hostname>` появляется в списке автоматически (`● онлайн`), доступен в выпадающем списке окон, для копирования `F5` и меню `Сервисы`/`Мониторинг`/`Логи`.
+
+Удаление агента: `sc.exe stop mc-web-agent && sc.exe delete mc-web-agent`.
+
 ## Горячие клавиши
 
 | Клавиша | Действие |
@@ -71,6 +98,6 @@ nginx -t && systemctl reload nginx
 ## Дорожная карта
 
 - [ ] Двухпанельный файловый режим в стиле Midnight Commander (выбор файлов без ручного ввода путей)
-- [ ] Агент для Windows (reverse tunnel / WSS + PowerShell)
+- [x] Агент для Windows (исходящий WSS + mTLS + PowerShell)
 - [ ] Избранные скрипты, теги, проектное редактирование
 - [ ] Подтверждение опасных действий и расширенный аудит

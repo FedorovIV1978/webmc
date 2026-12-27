@@ -27,10 +27,22 @@
   }
 
   async function loadServers() {
-    const data = await api('/api/servers');
-    state.servers = data.servers || [];
-    renderServerSelects();
-    renderServersList();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const data = await api('/api/servers');
+        state.servers = data.servers || [];
+        renderServerSelects();
+        renderServersList();
+        return;
+      } catch (e) {
+        if (attempt === 5) {
+          const el = $("activeContext");
+          if (el) el.textContent = 'Не удалось загрузить список серверов: ' + e.message;
+        } else {
+          await new Promise(r => setTimeout(r, 800));
+        }
+      }
+    }
   }
 
   function getServer(id) { return state.servers.find(s => String(s.id) === String(id)); }
@@ -41,7 +53,10 @@
       const pane = state.panes[paneId];
       const val = pane ? pane.serverId : sel.value;
       sel.innerHTML = '<option value="">-- выбрать сервер --</option>' +
-        state.servers.map(s => `<option value="${s.id}" ${String(s.id)===String(val)?'selected':''}>${esc(s.name)} (${esc(s.host||s.type)})</option>`).join('');
+        state.servers.map(s => {
+          const tag = s.type === 'agent' ? (s.online ? ' [онлайн]' : ' [офлайн]') : '';
+          return `<option value="${s.id}" ${String(s.id)===String(val)?'selected':''}>${esc(s.name)} (${esc(s.host||s.type)})${tag}</option>`;
+        }).join('');
     });
   }
 
@@ -432,8 +447,8 @@
     const el = $("serversList");
     el.innerHTML = state.servers.map(s => `
       <div class="srv-item" data-id="${s.id}">
-        <div class="name">${esc(s.name)} <span class="muted">[${esc(s.os_type||'linux')}]</span></div>
-        <div class="meta">${esc(s.username||'root')}@${esc(s.host)}:${s.port||22} · ${esc(s.type||'ssh')}</div>
+        <div class="name">${esc(s.name)} <span class="muted">[${esc(s.os_type||'linux')}]</span>${s.type==='agent' ? (s.online ? ' <span style="color:var(--green)">● онлайн</span>' : ' <span style="color:var(--red)">● офлайн</span>') : ''}</div>
+        <div class="meta">${s.type==='agent' ? 'агент (исходящее подключение)' : (esc(s.username||'root') + '@' + esc(s.host) + ':' + (s.port||22) + ' · ' + esc(s.type||'ssh'))}</div>
       </div>
     `).join('') || '<div class="muted" style="padding:12px">Серверов пока нет</div>';
     el.querySelectorAll('.srv-item').forEach(it => it.addEventListener('click', () => loadServerToForm(Number(it.dataset.id))));
@@ -451,6 +466,11 @@
   }
 
   async function saveServer() {
+    const editId = $("srvId").value.trim();
+    if (editId && getServer(Number(editId))?.type === 'agent') {
+      $("srvMsg").textContent = 'Windows-агент добавляется при установке, редактирование недоступно';
+      return;
+    }
     const data = {
       name: $("srvName").value.trim(),
       host: $("srvHost").value.trim(),

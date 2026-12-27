@@ -12,6 +12,7 @@ from aiohttp import web, WSMsgType
 import paramiko
 
 import db
+import agents
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -55,6 +56,62 @@ def ssh_exec(server, command, timeout=30):
         client.close()
 
 
+async def agent_exec(agent_id, script, timeout=60):
+    res = await agents.hub.call(agent_id, {"type": "exec", "script": script}, timeout=timeout)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error") or "agent exec failed")
+    return {"rc": int(res.get("rc") or 0), "out": res.get("out") or "", "err": res.get("err") or ""}
+
+
+def is_agent(server):
+    return server.get("type") == "agent"
+
+
+# ---------- agent terminal bridge ----------
+
+async def ws_term_agent(request, ws, server):
+    agent_id = server.get("agent_id")
+    if not agent_id or not agents.hub.is_online(agent_id):
+        await ws.send_json({"type": "error", "message": "агент не подключён"})
+        return
+    sid = uuid.uuid4().hex
+    agents.hub.shell_listeners[(agent_id, sid)] = ws
+    try:
+        res = await agents.hub.call(agent_id, {"type": "shell_open", "sid": sid}, timeout=30)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "не удалось запустить PowerShell")
+        await ws.send_json({"type": "ready", "server": {"id": server["id"], "name": server["name"], "host": ""}})
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    payload = json.loads(msg.data)
+                except Exception:
+                    payload = {"type": "in", "data": msg.data}
+                typ = payload.get("type")
+                if typ == "in":
+                    await agents.hub.send(agent_id, {"type": "shell_in", "sid": sid, "data": payload.get("data", "")})
+                elif typ == "exec_record":
+                    cmd = (payload.get("cmd") or "").strip()
+                    if cmd:
+                        db.record_command(cmd, server_name=server.get("name", ""), os_type="windows")
+                        db.audit(server["id"], server["name"], "cmd", cmd[:2000])
+                elif typ == "ping":
+                    await ws.send_json({"type": "pong"})
+            elif msg.type == WSMsgType.ERROR:
+                break
+    except Exception as e:
+        try:
+            await ws.send_json({"type": "error", "message": str(e)})
+        except Exception:
+            pass
+    finally:
+        agents.hub.shell_listeners.pop((agent_id, sid), None)
+        try:
+            await agents.hub.send(agent_id, {"type": "shell_close", "sid": sid})
+        except Exception:
+            pass
+
+
 # --- terminal sessions ---
 # each ws connection owns a paramiko channel + ssh client
 
@@ -71,6 +128,15 @@ async def ws_term(request):
     if not server:
         await ws.send_json({"type": "error", "message": "server not found"})
         await ws.close()
+        return ws
+
+    if is_agent(server):
+        await ws_term_agent(request, ws, server)
+        try:
+            if not ws.closed:
+                await ws.close()
+        except Exception:
+            pass
         return ws
 
     loop = asyncio.get_event_loop()
@@ -177,12 +243,19 @@ async def ws_term(request):
 # --- API ---
 
 async def api_servers(request):
-    return web.json_response({"servers": db.list_servers()})
+    servers = db.list_servers()
+    statuses = agents.hub.statuses()
+    for s in servers:
+        if s.get("type") == "agent":
+            st = statuses.get(s.get("agent_id"))
+            s["online"] = bool(st and st["online"])
+            s["last_seen"] = st["last_seen"] if st else None
+    return web.json_response({"servers": servers})
 
 
 async def api_server_create(request):
     data = await request.json()
-    if not data.get("name") or not data.get("host"):
+    if not data.get("name") or (data.get("type") != "agent" and not data.get("host")):
         return web.json_response({"error": "name and host required"}, status=400)
     sid = db.upsert_server(data)
     return web.json_response({"id": sid, "server": db.get_server(sid)})
@@ -209,8 +282,13 @@ async def api_server_test(request):
     server = db.get_server(sid)
     if not server:
         return web.json_response({"error": "not found"}, status=404)
-    loop = asyncio.get_event_loop()
     try:
+        if is_agent(server):
+            res = await agent_exec(server["agent_id"],
+                                   "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
+                                   "Write-Output 'MCWEB_OK'; hostname; [Environment]::OSVersion.VersionString", 30)
+            return web.json_response({"ok": "MCWEB_OK" in res["out"], "rc": res["rc"], "out": res["out"], "err": res["err"]})
+        loop = asyncio.get_event_loop()
         rc, out, err = await loop.run_in_executor(None, ssh_exec, server, "echo MCWEB_OK && hostname && uname -a", 20)
         return web.json_response({"ok": rc == 0, "rc": rc, "out": out, "err": err})
     except Exception as e:
@@ -235,96 +313,66 @@ async def api_commands_record(request):
 
 # --- file copy (F5) ---
 
-def sftp_copy(src_server, dst_server, src_path, dst_path):
-    # Supports local-like paths on remote servers via SFTP.
-    # Strategy: stream through this host (simple, reliable). For large files could be optimized.
-    src_client = make_ssh_client(src_server)
-    dst_client = make_ssh_client(dst_server)
+def _basename(path):
+    return [p for p in path.replace('\\', '/').split('/') if p][-1] if path.replace('\\', '/').strip('/') else ''
+
+
+async def make_file_iface(server):
+    loop = asyncio.get_event_loop()
+    if is_agent(server):
+        return agents.AgentFile(server["agent_id"], "")
+    client = await loop.run_in_executor(None, make_ssh_client, server)
+    return agents.SSHFile(client, loop)
+
+
+async def async_copy(src_server, dst_server, src_path, dst_path):
+    """Generic file/dir copy between SSH and agent-backed servers."""
+    src = await make_file_iface(src_server)
+    dst = await make_file_iface(dst_server)
+    copied = []
     try:
-        sftp_src = src_client.open_sftp()
-        sftp_dst = dst_client.open_sftp()
+        is_dir = False
         try:
-            st = sftp_src.stat(src_path)
-            is_dir = __import__('stat').S_ISDIR(st.st_mode)
+            is_dir = (await src.stat(src_path))["is_dir"]
         except Exception:
-            is_dir = False
+            pass
 
-        copied = []
-
-        def copy_file(sp, dp):
-            # ensure parent dir exists
-            parent = os.path.dirname(dp)
+        async def copy_file(sp, dp):
+            parent = dp.replace('\\', '/').rsplit('/', 1)[0] if '/' in dp.replace('\\', '/') else ''
             if parent:
-                try:
-                    sftp_dst.stat(parent)
-                except Exception:
-                    # try mkdir -p via ssh
-                    dst_client.exec_command(f"mkdir -p {shlex.quote(parent)}")
-                    time.sleep(0.1)
-            with sftp_src.open(sp, 'rb') as rf:
-                with sftp_dst.open(dp, 'wb') as wf:
-                    while True:
-                        data = rf.read(1024 * 256)
-                        if not data:
-                            break
-                        wf.write(data)
+                await dst.mkdir(parent)
+            data = await src.read(sp)
+            await dst.write(dp, data)
             copied.append(dp)
 
-        def copy_dir(sp, dp):
-            try:
-                sftp_dst.mkdir(dp)
-            except Exception:
-                pass
-            for entry in sftp_src.listdir_attr(sp):
-                name = entry.filename
+        async def copy_dir(sp, dp):
+            await dst.mkdir(dp)
+            for entry in await src.listdir(sp):
+                name = entry["name"]
                 if name in ('.', '..'):
                     continue
-                child_s = sp.rstrip('/') + '/' + name
-                child_d = dp.rstrip('/') + '/' + name
-                mode = entry.st_mode
-                import stat as statmod
-                if statmod.S_ISDIR(mode):
-                    copy_dir(child_s, child_d)
+                cs = sp.rstrip('/\\') + '/' + name
+                cd = dp.rstrip('/\\') + '/' + name
+                if entry.get("is_dir"):
+                    await copy_dir(cs, cd)
                 else:
-                    copy_file(child_s, child_d)
+                    await copy_file(cs, cd)
 
         if is_dir:
-            # copy dir into dst_path (like mc: copy source dir into target dir)
-            base = os.path.basename(src_path.rstrip('/'))
-            target = dst_path.rstrip('/') + '/' + base
-            copy_dir(src_path.rstrip('/'), target)
+            target = dst_path.rstrip('/\\') + '/' + _basename(src_path.rstrip('/\\'))
+            await copy_dir(src_path.rstrip('/\\'), target)
         else:
-            # if dst is dir, place file inside
+            dst_is_dir = False
             try:
-                st = sftp_dst.stat(dst_path)
-                import stat as statmod
-                if statmod.S_ISDIR(st.st_mode):
-                    target = dst_path.rstrip('/') + '/' + os.path.basename(src_path)
-                else:
-                    target = dst_path
+                dst_is_dir = (await dst.stat(dst_path))["is_dir"]
             except Exception:
-                # maybe dst_path is a full filename
-                target = dst_path
-            copy_file(src_path, target)
-
+                pass
+            target = (dst_path.rstrip('/\\') + '/' + _basename(src_path)) if dst_is_dir else dst_path
+            await copy_file(src_path, target)
         return {"ok": True, "copied_count": len(copied), "target": target}
     finally:
-        try:
-            sftp_src.close()
-        except Exception:
-            pass
-        try:
-            sftp_dst.close()
-        except Exception:
-            pass
-        try:
-            src_client.close()
-        except Exception:
-            pass
-        try:
-            dst_client.close()
-        except Exception:
-            pass
+        await src.close()
+        await dst.close()
 
 
 async def api_copy(request):
@@ -339,16 +387,127 @@ async def api_copy(request):
     dst = db.get_server(dst_id)
     if not src or not dst:
         return web.json_response({"error": "server not found"}, status=404)
-    loop = asyncio.get_event_loop()
     try:
-        res = await loop.run_in_executor(None, sftp_copy, src, dst, src_path, dst_path)
+        res = await async_copy(src, dst, src_path, dst_path)
         db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}")
         return web.json_response(res)
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"ok": False, "error": str(e)}, status=500)
 
-# --- system actions (Linux-focused; Windows agent later) ---
+# --- system actions: Linux (SSH) + Windows (agent) ---
+
+WIN_PREFIX = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
+
+
+def win_ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+async def win_services_list(agent_id):
+    script = WIN_PREFIX + """
+Get-Service | Select-Object -First 200 | ForEach-Object {
+  "{0}`t{1}`t{2}" -f $_.Name, $_.Status, $_.DisplayName
+}
+"""
+    res = await agent_exec(agent_id, script, timeout=30)
+    items = []
+    for line in res["out"].splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            items.append({"name": parts[0], "load": parts[1], "active": parts[2]})
+        elif line.strip():
+            items.append({"name": line.strip(), "load": "", "active": ""})
+    return {"ok": True, "items": items, "err": res["err"]}
+
+
+async def win_service_action(agent_id, service, action):
+    if action not in ("restart", "start", "stop", "status"):
+        return {"ok": False, "error": "bad action"}
+    if not service or any(c in service for c in "'\r\n`"):
+        return {"ok": False, "error": "bad service name"}
+    q = win_ps_quote(service)
+    act = {
+        "start": f"Start-Service -Name {q}",
+        "stop": f"Stop-Service -Name {q} -Force",
+        "restart": f"Restart-Service -Name {q} -Force",
+        "status": "$null",
+    }[action]
+    script = WIN_PREFIX + f"""
+try {{ {act}; $err = '' }} catch {{ $err = $_.Exception.Message }}
+$s = Get-Service -Name {q} -ErrorAction SilentlyContinue
+Write-Output ("STATE=" + $(if ($s) {{ $s.Status }} else {{ 'NotFound' }}))
+if ($err) {{ Write-Output ("ERROR=" + $err) }}
+"""
+    res = await agent_exec(agent_id, script, timeout=60)
+    return {"ok": "ERROR=" not in res["out"], "rc": res["rc"], "out": res["out"], "err": res["err"]}
+
+
+async def win_logs(agent_id, unit=None, lines=100, grep=None):
+    lines = max(10, min(int(lines or 100), 1000))
+    qunit = win_ps_quote(unit) if unit else "$null"
+    qgrep = win_ps_quote(grep) if grep else "$null"
+    script = WIN_PREFIX + f"""
+$lines = {lines}
+$unit = {qunit}
+$grep = {qgrep}
+if ($unit -and (Test-Path -LiteralPath $unit)) {{
+  $raw = Get-Content -LiteralPath $unit -Tail $lines
+}} elseif ($unit) {{
+  $ev = Get-WinEvent -LogName $unit -MaxEvents ($lines * 3) -ErrorAction SilentlyContinue
+  $raw = $ev | ForEach-Object {{ "{{0:yyyy-MM-dd HH:mm:ss}} [{{1}}] {{2}}: {{3}}" -f $_.TimeCreated, $_.Id, $_.ProviderName, ($_.Message -replace '\\s+',' ') }}
+}} else {{
+  $ev = Get-WinEvent -FilterHashtable @{{LogName=@('System','Application'); StartTime=(Get-Date).AddHours(-12)}} -ErrorAction SilentlyContinue
+  $raw = $ev | Sort-Object TimeCreated | Select-Object -Last $lines | ForEach-Object {{ "{{0:yyyy-MM-dd HH:mm:ss}} [{{1}}] {{2}}: {{3}}" -f $_.TimeCreated, $_.Id, $_.ProviderName, ($_.Message -replace '\\s+',' ') }}
+}}
+if ($grep) {{ $raw = $raw | Where-Object {{ $_ -like ("*" + $grep + "*") }} }}
+$raw | Select-Object -Last $lines
+"""
+    res = await agent_exec(agent_id, script, timeout=60)
+    return {"ok": True, "rc": res["rc"], "out": res["out"][-200000:], "err": res["err"]}
+
+
+async def win_monitor(agent_id):
+    script = WIN_PREFIX + """
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = Get-CimInstance Win32_Processor
+echo '===HOST==='
+hostname
+[Environment]::OSVersion.VersionString
+echo '===UPTIME==='
+$up = (Get-Date) - $os.LastBootUpTime
+"Uptime: {0}d {1}h {2}m" -f $up.Days, $up.Hours, $up.Minutes
+echo '===LOAD==='
+"CPU load: {0}%" -f (($cpu | Measure-Object LoadPercentage -Average).Average)
+echo '===MEM==='
+"Total: {0:N0} MB" -f ($os.TotalVisibleMemorySize / 1024)
+"Free : {0:N0} MB" -f ($os.FreePhysicalMemory / 1024)
+"Used : {0:N0} MB" -f (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1024)
+echo '===DISK==='
+Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+  "{0} {1:N0}MB free / {2:N0}MB" -f $_.DeviceID, ($_.FreeSpace/1MB), ($_.Size/1MB)
+}
+echo '===TOPCPU==='
+Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 Name,Id,CPU | Format-Table -AutoSize | Out-String
+echo '===TOPMEM==='
+Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 Name,Id,@{N='MB';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize | Out-String
+echo '===NET==='
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' } | Select-Object InterfaceAlias,IPAddress | Format-Table -AutoSize | Out-String
+echo '===END==='
+"""
+    res = await agent_exec(agent_id, script, timeout=60)
+    sections, current, buf = {}, None, []
+    for line in res["out"].splitlines():
+        if line.startswith('===') and line.endswith('==='):
+            if current:
+                sections[current] = "\n".join(buf).strip()
+            current, buf = line.strip('='), []
+        else:
+            buf.append(line)
+    if current:
+        sections[current] = "\n".join(buf).strip()
+    return {"ok": True, "sections": sections, "raw": res["out"], "err": res["err"]}
+
 
 def linux_services_list(server):
     # list systemd services
@@ -431,9 +590,11 @@ async def api_services(request):
     server = db.get_server(sid)
     if not server:
         return web.json_response({"error": "not found"}, status=404)
-    loop = asyncio.get_event_loop()
     try:
-        res = await loop.run_in_executor(None, linux_services_list, server)
+        if is_agent(server):
+            res = await win_services_list(server["agent_id"])
+        else:
+            res = await asyncio.get_event_loop().run_in_executor(None, linux_services_list, server)
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
@@ -447,9 +608,11 @@ async def api_service_action(request):
     data = await request.json()
     service = data.get("service", "")
     action = data.get("action", "status")
-    loop = asyncio.get_event_loop()
     try:
-        res = await loop.run_in_executor(None, linux_service_action, server, service, action)
+        if is_agent(server):
+            res = await win_service_action(server["agent_id"], service, action)
+        else:
+            res = await asyncio.get_event_loop().run_in_executor(None, linux_service_action, server, service, action)
         db.audit(sid, server["name"], f"service:{action}", service)
         return web.json_response(res)
     except Exception as e:
@@ -464,9 +627,11 @@ async def api_logs(request):
     unit = request.query.get("unit")
     lines = request.query.get("lines", "120")
     grep = request.query.get("grep")
-    loop = asyncio.get_event_loop()
     try:
-        res = await loop.run_in_executor(None, linux_logs, server, unit, lines, grep)
+        if is_agent(server):
+            res = await win_logs(server["agent_id"], unit, lines, grep)
+        else:
+            res = await asyncio.get_event_loop().run_in_executor(None, linux_logs, server, unit, lines, grep)
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
@@ -477,9 +642,11 @@ async def api_monitor(request):
     server = db.get_server(sid)
     if not server:
         return web.json_response({"error": "not found"}, status=404)
-    loop = asyncio.get_event_loop()
     try:
-        res = await loop.run_in_executor(None, linux_monitor, server)
+        if is_agent(server):
+            res = await win_monitor(server["agent_id"])
+        else:
+            res = await asyncio.get_event_loop().run_in_executor(None, linux_monitor, server)
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
@@ -528,6 +695,7 @@ def make_app():
     app = web.Application(middlewares=[security_headers])
     app.router.add_get("/", index)
     app.router.add_get("/ws/term", ws_term)
+    app.router.add_get("/agent/ws", agents.ws_agent)
     app.router.add_get("/api/servers", api_servers)
     app.router.add_post("/api/servers", api_server_create)
     app.router.add_put("/api/servers/{id}", api_server_update)
