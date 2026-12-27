@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mc-web console</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">mc-web</span>
+        <span class="muted">multi-console</span>
+      </div>
+      <div class="topbar-center">
+        <div id="activeContext" class="active-context">нет активного окна</div>
+        <div class="screen-nav">
+          <button class="btn" id="prevScreenBtn" title="Предыдущий экран (Alt+Left)">◀</button>
+          <span id="screenIndicator" class="screen-indicator">экран 1/1</span>
+          <button class="btn" id="nextScreenBtn" title="Следующий экран (Alt+Right)">▶</button>
+          <button class="btn" id="addScreenBtn" title="Новый экран">+ экран</button>
+          <button class="btn" id="addPaneBtn" title="Добавить окно на экран">+ окно</button>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn" id="btnServices" title="Сервисы (активное окно)">Сервисы</button>
+        <button class="btn" id="btnMonitor" title="Мониторинг (активное окно)">Мониторинг</button>
+        <button class="btn" id="btnLogs" title="Логи (активное окно)">Логи</button>
+        <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
+        <button class="btn" id="btnServers" title="Серверы">Серверы</button>
+      </div>
+    </header>
+
+    <div class="hintbar">
+      <span><b>F5</b> копировать</span>
+      <span><b>Alt+V</b> пометить «откуда» (зелёный)</span>
+      <span><b>Alt+C</b> пометить «куда» (красный)</span>
+      <span><b>Ctrl+K</b> палитра команд</span>
+      <span><b>Alt+←/→</b> экраны</span>
+      <span><b>Alt+N</b> новое окно</span>
+      <span class="muted">Клик по окну делает его активным. История команд общая для всех серверов.</span>
+    </div>
+
+    <main id="viewport" class="viewport">
+      <div id="screens" class="screens"></div>
+    </main>
+  </div>
+
+  <!-- Command palette -->
+  <div id="paletteOverlay" class="overlay hidden">
+    <div class="modal palette-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Командная палитра</div>
+          <div class="modal-sub" id="paletteSub">Общая база уникальных команд. Enter — выполнить в активном окне.</div>
+        </div>
+        <button class="btn" id="paletteClose">✕</button>
+      </div>
+      <input id="paletteInput" class="input" placeholder="Поиск: например systemctl, tail, docker..." autocomplete="off" />
+      <div class="palette-meta">
+        <label><input type="checkbox" id="paletteRun" checked /> Выполнить сразу</label>
+        <label><input type="checkbox" id="paletteRecord" checked /> Записать в историю</label>
+        <span class="muted" id="paletteCount"></span>
+      </div>
+      <div id="paletteList" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Servers modal -->
+  <div id="serversOverlay" class="overlay hidden">
+    <div class="modal servers-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Серверы</div>
+          <div class="modal-sub">SSH-подключения (Linux). Windows-агент добавляется следующим этапом.</div>
+        </div>
+        <button class="btn" id="serversClose">✕</button>
+      </div>
+      <div class="servers-layout">
+        <div class="servers-list" id="serversList"></div>
+        <div class="server-form">
+          <div class="form-title">Добавить / изменить</div>
+          <input type="hidden" id="srvId" />
+          <label>Имя<input id="srvName" class="input" placeholder="prod-1" /></label>
+          <label>Host<input id="srvHost" class="input" placeholder="10.0.0.1" /></label>
+          <div class="row2">
+            <label>Порт<input id="srvPort" class="input" type="number" value="22" /></label>
+            <label>Пользователь<input id="srvUser" class="input" value="root" /></label>
+          </div>
+          <label>Путь к SSH ключу (на сервере mc-web)<input id="srvKey" class="input" placeholder="/root/.ssh/id_ed25519" /></label>
+          <label>Тип ОС
+            <select id="srvOs" class="input">
+              <option value="linux">linux</option>
+              <option value="windows">windows</option>
+            </select>
+          </label>
+          <div class="form-actions">
+            <button class="btn primary" id="srvSave">Сохранить</button>
+            <button class="btn" id="srvNew">Новый</button>
+            <button class="btn danger" id="srvDelete">Удалить</button>
+            <button class="btn" id="srvTest">Проверка SSH</button>
+          </div>
+          <div id="srvMsg" class="muted"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Copy modal -->
+  <div id="copyOverlay" class="overlay hidden">
+    <div class="modal copy-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Копирование файлов (F5)</div>
+          <div class="modal-sub" id="copySub"></div>
+        </div>
+        <button class="btn" id="copyClose">✕</button>
+      </div>
+      <div class="copy-grid">
+        <div class="copy-side source-side">
+          <div class="copy-side-title">Источник (зелёный)</div>
+          <div id="copySrcName" class="copy-server-name"></div>
+          <label>Путь на источнике<input id="copySrcPath" class="input" placeholder="/etc/nginx/nginx.conf или /var/log/" /></label>
+        </div>
+        <div class="copy-side dest-side">
+          <div class="copy-side-title">Назначение (красный)</div>
+          <div id="copyDstName" class="copy-server-name"></div>
+          <label>Путь на назначении<input id="copyDstPath" class="input" placeholder="/tmp/" /></label>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="btn primary" id="copyRun">Копировать</button>
+        <button class="btn" id="copySwap">Поменять местами</button>
+        <span id="copyMsg" class="muted"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Side panel (services/monitor/logs) -->
+  <div id="sideOverlay" class="overlay hidden">
+    <div class="modal side-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title" id="sideTitle">Панель</div>
+          <div class="modal-sub" id="sideSub"></div>
+        </div>
+        <div class="row">
+          <button class="btn" id="sideRefresh">Обновить</button>
+          <button class="btn" id="sideClose">✕</button>
+        </div>
+      </div>
+      <div id="sideBody" class="side-body"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+# secrets & runtime data
+certs/
+data/
+venv/
+*.p12
+*.key
+*.crt
+*.csr
+*.srl
+*.db
+.env
+
+# python
+__pycache__/
+*.py[cod]
+*.log
+
+# editor / os
+.DS_Store
+.idea/
+.vscode/

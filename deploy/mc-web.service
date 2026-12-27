@@ -1,0 +1,17 @@
+[Unit]
+Description=mc-web multi-console web service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/mc-web
+Environment=MCWEB_HOST=127.0.0.1
+Environment=MCWEB_PORT=8088
+Environment=MCWEB_DB=/opt/mc-web/data/mcweb.db
+ExecStart=/usr/bin/python3 /opt/mc-web/app/main.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
