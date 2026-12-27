@@ -2,7 +2,11 @@
 # Создаёт собственный CA и клиентский сертификат для mTLS.
 set -euo pipefail
 CERT_DIR="${1:-/opt/mc-web/certs}"
-PASS="${MCWEB_CERT_PASS:-mcweb123}"
+if [ -n "${MCWEB_CERT_PASS:-}" ]; then
+  PASS="$MCWEB_CERT_PASS"
+else
+  PASS="$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)"
+fi
 install -d -m 700 "$CERT_DIR"
 cd "$CERT_DIR"
 
