@@ -48,16 +48,68 @@
   function getServer(id) { return state.servers.find(s => String(s.id) === String(id)); }
 
   function renderServerSelects() {
-    document.querySelectorAll('.pane-server-select').forEach(sel => {
-      const paneId = sel.dataset.paneId;
-      const pane = state.panes[paneId];
-      const val = pane ? pane.serverId : sel.value;
-      sel.innerHTML = '<option value="">-- выбрать сервер --</option>' +
-        state.servers.map(s => {
-          const tag = s.type === 'agent' ? (s.online ? ' [онлайн]' : ' [офлайн]') : '';
-          return `<option value="${s.id}" ${String(s.id)===String(val)?'selected':''}>${esc(s.name)} (${esc(s.host||s.type)})${tag}</option>`;
-        }).join('');
+    document.querySelectorAll('.pane-server-select').forEach(btn => {
+      const pane = state.panes[btn.dataset.paneId];
+      const s = pane ? getServer(pane.serverId) : null;
+      btn.innerHTML = `<span>${esc(s ? s.name : '-- выбрать сервер --')}</span><span class="caret">▾</span>`;
+      btn.title = s ? (s.name + (s.host ? ' (' + s.host + ')' : ' [агент]')) : 'Выбрать сервер';
     });
+  }
+
+  let ddPaneId = null;
+
+  function closeServerDropdown() {
+    const dd = $("serverDropdown");
+    if (dd) { dd.classList.add('hidden'); dd.innerHTML = ''; }
+    document.querySelectorAll('.pane-server-select.open').forEach(b => b.classList.remove('open'));
+    ddPaneId = null;
+  }
+
+  function openServerDropdown(btn) {
+    const dd = $("serverDropdown");
+    if (!dd) return;
+    if (ddPaneId === btn.dataset.paneId) { closeServerDropdown(); return; }
+    closeServerDropdown();
+    const pane = state.panes[btn.dataset.paneId];
+    if (!pane) return;
+    ddPaneId = btn.dataset.paneId;
+    btn.classList.add('open');
+    const opts = [{id:'', name:'-- выбрать сервер --', type:'', meta:''}].concat(state.servers);
+    dd.innerHTML = opts.map(s => {
+      const sel = String(s.id || '') === String(pane.serverId || '');
+      let meta = '';
+      if (s.type === 'agent') meta = `<span class="${s.online ? 'sd-on' : 'sd-off'}">${s.online ? '● онлайн' : '● офлайн'}</span>`;
+      else if (s.host) meta = `<span class="sd-meta">${esc(s.host)}${s.port && s.port != 22 ? ':' + s.port : ''}</span>`;
+      return `<div class="sd-item ${sel ? 'sel' : ''}" data-server-id="${s.id || ''}"><span class="sd-name">${esc(s.name)}</span>${meta}</div>`;
+    }).join('');
+    const r = btn.getBoundingClientRect();
+    dd.classList.remove('hidden');
+    const w = dd.offsetWidth, h = dd.offsetHeight;
+    let left = r.left, top = r.bottom + 4;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, r.right - w);
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 4);
+    dd.style.left = left + 'px';
+    dd.style.top = top + 'px';
+    dd.querySelectorAll('.sd-item').forEach(it => {
+      it.addEventListener('mousedown', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const pid = ddPaneId;
+        const newId = it.dataset.serverId ? Number(it.dataset.serverId) : null;
+        closeServerDropdown();
+        chooseServer(pid, newId);
+      });
+    });
+  }
+
+  function chooseServer(paneId, newId) {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    if (String(newId) === String(pane.serverId)) return;
+    pane.serverId = newId;
+    pane.serverName = getServer(newId)?.name;
+    renderServerSelects();
+    updatePaneHeader(paneId);
+    connectPane(paneId);
   }
 
   function makeScreen(withPanes=2) {
@@ -108,6 +160,7 @@
   }
 
   function renderScreens() {
+    closeServerDropdown();
     screensEl.innerHTML = state.screens.map((screen, si) => `
       <div class="screen" data-screen-id="${screen.id}">
         ${screen.panes.map(pid => renderPane(pid)).join('')}
@@ -117,14 +170,9 @@
     document.querySelectorAll('.pane').forEach(el => {
       const paneId = el.dataset.paneId;
       el.addEventListener('mousedown', () => setActivePane(paneId));
-      el.querySelector('.pane-server-select').addEventListener('change', (e) => {
-        const pane = state.panes[paneId];
-        const newId = e.target.value ? Number(e.target.value) : null;
-        if (String(newId) === String(pane.serverId)) return;
-        pane.serverId = newId;
-        pane.serverName = getServer(newId)?.name;
-        updatePaneHeader(paneId);
-        connectPane(paneId);
+      el.querySelector('.pane-server-select').addEventListener('click', (e) => {
+        e.stopPropagation();
+        openServerDropdown(e.currentTarget);
       });
       el.querySelector('.btn-mark-src').addEventListener('click', (e) => { e.stopPropagation(); markSource(paneId); });
       el.querySelector('.btn-mark-dst').addEventListener('click', (e) => { e.stopPropagation(); markDest(paneId); });
@@ -178,7 +226,7 @@
             </span>
           </div>
           <div class="pane-actions">
-            <select class="pane-server-select" data-pane-id="${paneId}"></select>
+            <button type="button" class="pane-server-select" data-pane-id="${paneId}" aria-haspopup="listbox"></button>
             <button class="btn btn-mark-src" title="Отметить как источник (Alt+V)">SRC</button>
             <button class="btn btn-mark-dst" title="Отметить как назначение (Alt+C)">DST</button>
             <button class="btn btn-reconnect" title="Переподключить">↻</button>
@@ -244,6 +292,7 @@
 
   function showScreen(idx) {
     if (idx < 0 || idx >= state.screens.length) return;
+    closeServerDropdown();
     state.screenIndex = idx;
     applyScreenTransform();
     // focus a pane on this screen
@@ -742,11 +791,16 @@
     });
 
     window.addEventListener('resize', () => {
+      closeServerDropdown();
       Object.values(state.panes).forEach(p => { try { p.fit?.fit(); sendResize(p.id); } catch(e) {} });
     });
+    document.addEventListener('click', (e) => {
+      if (ddPaneId && (!e.target.closest || !e.target.closest('#serverDropdown, .pane-server-select'))) closeServerDropdown();
+    }, true);
 
     // Global hotkeys (capture so we beat xterm)
     window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && ddPaneId) { closeServerDropdown(); e.preventDefault(); e.stopPropagation(); return; }
       const paletteOpen = !$("paletteOverlay").classList.contains('hidden');
       if (paletteOpen) return; // palette handles its own keys
 

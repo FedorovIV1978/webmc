@@ -71,7 +71,33 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .badge.dst { color: #ff8a8a; background: rgba(255,93,93,0.12); border-color: rgba(255,93,93,0.5); }
 .pane-actions { display: flex; gap: 6px; align-items: center; }
 .pane-actions .btn { padding: 4px 7px; font-size: 11px; }
-.pane-actions select { background: #111821; color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font-size: 12px; max-width: 220px; }
+.pane-actions .pane-server-select {
+  background: #111821; color: var(--text); border: 1px solid var(--border); border-radius: 4px;
+  padding: 4px 8px; font-size: 12px; max-width: 220px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px; font-family: inherit;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.pane-actions .pane-server-select:hover, .pane-actions .pane-server-select.open {
+  border-color: var(--accent); background: #182534;
+}
+.pane-actions .pane-server-select .caret { color: var(--muted); flex-shrink: 0; }
+
+/* Floating server picker (outside transformed gallery) */
+.server-dropdown {
+  position: fixed; z-index: 2000; min-width: 240px; max-width: 380px; max-height: 340px;
+  overflow-y: auto; background: #151d28; border: 1px solid #3a4a5f; border-radius: 6px;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.65); padding: 4px;
+}
+.server-dropdown .sd-item {
+  padding: 7px 9px; border-radius: 4px; cursor: pointer; font-size: 13px;
+  display: flex; justify-content: space-between; gap: 10px; align-items: center;
+}
+.server-dropdown .sd-item:hover { background: #223042; }
+.server-dropdown .sd-item.sel { background: #1c3550; }
+.server-dropdown .sd-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-dropdown .sd-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.server-dropdown .sd-on { color: var(--green); }
+.server-dropdown .sd-off { color: var(--red); }
 .term-wrap { flex: 1; min-height: 0; padding: 4px; background: #000; }
 .term-wrap .xterm, .term-wrap .xterm-viewport, .term-wrap .xterm-screen { height: 100%; }
 
