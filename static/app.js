@@ -11,6 +11,8 @@
     screenIndex: 0,
     paletteItems: [],
     paletteSel: 0,
+    paletteGroups: [],
+    paletteGroupFilter: '',
   };
 
   const $ = (id) => document.getElementById(id);
@@ -435,6 +437,8 @@
   }
 
   // ---------- Command palette ----------
+  const GROUP_COLORS = ['#4da3ff','#2ecc71','#f2c94c','#ff7a59','#b388ff','#00c2a8','#ff5fa2','#9ad1ff'];
+
   function openPalette() {
     $("paletteOverlay").classList.remove('hidden');
     $("paletteInput").value = '';
@@ -446,26 +450,106 @@
 
   async function loadPalette(q) {
     try {
-      const data = await api('/api/commands/search?q=' + encodeURIComponent(q||'') + '&limit=80');
+      const g = state.paletteGroupFilter || '';
+      const data = await api('/api/commands/search?q=' + encodeURIComponent(q||'') + '&limit=120&group=' + encodeURIComponent(g));
       state.paletteItems = data.items || [];
-      state.paletteSel = 0;
+      state.paletteGroups = data.groups || [];
+      if (state.paletteSel >= state.paletteItems.length) state.paletteSel = Math.max(0, state.paletteItems.length - 1);
+      renderPaletteGroups();
       renderPalette();
     } catch(e) {
       $("paletteList").innerHTML = `<div class="muted" style="padding:12px">Ошибка: ${esc(e.message)}</div>`;
     }
   }
 
+  function renderPaletteGroups() {
+    const el = $("paletteGroups");
+    if (!el) return;
+    const groups = state.paletteGroups || [];
+    const active = state.paletteGroupFilter || '';
+    const chips = [
+      {name:'', label:'Все', color:''},
+      {name:'__none__', label:'Без каталога', color:'#888'},
+      ...groups.map(g => ({name:g.name, label:g.name, color:g.color||'#4da3ff', cnt:g.cnt}))
+    ];
+    el.innerHTML = chips.map(c => {
+      const sel = active === c.name ? 'sel' : '';
+      const dot = c.color ? `<span class="pg-dot" style="background:${esc(c.color)}"></span>` : '';
+      const cnt = c.cnt ? `<span class="pg-cnt">${c.cnt}</span>` : '';
+      return `<button class="pg-chip ${sel}" data-g="${esc(c.name)}">${dot}<span>${esc(c.label)}</span>${cnt}</button>`;
+    }).join('') + `<button class="pg-chip pg-new" data-g="__new__">+ каталог</button>`;
+    el.querySelectorAll('.pg-chip').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const g = btn.dataset.g;
+        if (g === '__new__') { createCommandGroup(); return; }
+        state.paletteGroupFilter = g;
+        loadPalette($("paletteInput").value || '');
+      });
+    });
+  }
+
+  async function createCommandGroup() {
+    const name = prompt('Название каталога (например: Серверы, Файлы, Docker):', '');
+    if (!name || !name.trim()) return;
+    const color = prompt('Цвет (#hex), можно оставить пустым:', GROUP_COLORS[(state.paletteGroups.length) % GROUP_COLORS.length] || '#4da3ff') || '';
+    state.paletteGroupFilter = name.trim();
+    // no separate group create API; group is assigned to commands. Just set filter and show hint.
+    renderPaletteGroups();
+    await loadPalette($("paletteInput").value || '');
+    alert('Каталог "' + name.trim() + '" будет создан, когда вы назначите его команде (кнопка ✎ у команды).');
+  }
+
   function renderPalette() {
     const items = state.paletteItems;
     $("paletteCount").textContent = `${items.length} команд`;
-    $("paletteList").innerHTML = items.map((it, idx) => `
+    $("paletteList").innerHTML = items.map((it, idx) => {
+      const color = it.color || (it.grp ? '#4da3ff' : 'transparent');
+      const grp = it.grp ? `<span class="pal-grp" style="border-color:${esc(it.color||'#4da3ff')};color:${esc(it.color||'#9ad1ff')}">${esc(it.grp)}</span>` : '';
+      return `
       <div class="pal-item ${idx===state.paletteSel?'sel':''}" data-idx="${idx}">
-        <div class="pal-cmd">${esc(it.cmd)}</div>
-        <div class="pal-meta">${it.count||1}× · ${it.last_server ? esc(it.last_server) : ''}<br>${it.last_used ? new Date(it.last_used*1000).toLocaleString() : ''}</div>
-      </div>
-    `).join('') || `<div class="muted" style="padding:12px">Ничего не найдено</div>`;
+        <div class="pal-color" style="background:${esc(color)}"></div>
+        <div class="pal-main">
+          <div class="pal-cmd">${esc(it.cmd)}</div>
+          <div class="pal-meta-line">${grp}<span>${it.count||1}×</span>${it.last_server ? `<span>· ${esc(it.last_server)}</span>` : ''}<span>· ${it.last_used ? new Date(it.last_used*1000).toLocaleString() : ''}</span></div>
+        </div>
+        <div class="pal-actions">
+          <button class="btn btn-xs pal-edit" data-id="${it.id}" title="Каталог / цвет">✎</button>
+          <button class="btn btn-xs danger pal-del" data-id="${it.id}" title="Удалить команду">🗑</button>
+        </div>
+      </div>`;
+    }).join('') || `<div class="muted" style="padding:12px">Ничего не найдено. Можно ввести новую команду и нажать Enter.</div>`;
     $("paletteList").querySelectorAll('.pal-item').forEach(el => {
-      el.addEventListener('click', () => { state.paletteSel = Number(el.dataset.idx); runPaletteSelection(); });
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('.pal-actions')) return;
+        state.paletteSel = Number(el.dataset.idx); runPaletteSelection();
+      });
+    });
+    $("paletteList").querySelectorAll('.pal-del').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const id = Number(btn.dataset.id);
+        if (!confirm('Удалить команду из палитры?')) return;
+        try { await api('/api/commands/' + id, {method:'DELETE'}); await loadPalette($("paletteInput").value || ''); }
+        catch(err) { alert('Ошибка: ' + err.message); }
+      });
+    });
+    $("paletteList").querySelectorAll('.pal-edit').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const id = Number(btn.dataset.id);
+        const item = state.paletteItems.find(x => Number(x.id) === id);
+        if (!item) return;
+        const grp = prompt('Каталог/коллекция (пусто = без каталога):', item.grp || '');
+        if (grp === null) return;
+        const colorDefault = item.color || GROUP_COLORS[(state.paletteGroups.length) % GROUP_COLORS.length] || '#4da3ff';
+        const color = prompt('Цвет каталога (#hex). Примеры: #4da3ff #2ecc71 #f2c94c #ff7a59 #b388ff', colorDefault);
+        if (color === null) return;
+        try {
+          await api('/api/commands/' + id, {method:'PUT', body: JSON.stringify({grp: grp.trim(), color: color.trim()})});
+          await loadPalette($("paletteInput").value || '');
+        } catch(err) { alert('Ошибка: ' + err.message); }
+      });
     });
   }
 
@@ -793,16 +877,24 @@
       row.addEventListener('click', (e) => {
         e.stopPropagation(); setActivePane(paneId);
         const idx = Number(row.dataset.idx);
+        const ent = fm.entries[idx];
         fm.cursor = idx;
         const name = row.dataset.name;
-        // toggle selection on checkbox area or ctrl-click; plain click selects row and toggles
-        if (e.ctrlKey || e.metaKey || e.target.classList.contains('fm-check')) {
+        const isCheck = e.ctrlKey || e.metaKey || (e.target && e.target.classList && e.target.classList.contains('fm-check'));
+        if (isCheck) {
           fm.selected[name] = !fm.selected[name];
-        } else {
-          // single click: toggle selection
-          fm.selected[name] = !fm.selected[name];
+          renderFM(paneId);
+          focusFMList(paneId);
+          return;
         }
+        // plain click: open dirs, toggle-select files
+        if (ent && ent.is_dir) {
+          loadFM(paneId, fmJoin(fm.path, ent.name));
+          return;
+        }
+        fm.selected[name] = !fm.selected[name];
         renderFM(paneId);
+        focusFMList(paneId);
       });
       row.addEventListener('dblclick', (e) => {
         e.stopPropagation();

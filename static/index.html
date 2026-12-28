@@ -58,13 +58,15 @@
         </div>
         <button class="btn" id="paletteClose">✕</button>
       </div>
-      <input id="paletteInput" class="input" placeholder="Поиск: например systemctl, tail, docker..." autocomplete="off" />
+      <input id="paletteInput" class="input" placeholder="Поиск команды или введите новую команду..." autocomplete="off" />
       <div class="palette-meta">
         <label><input type="checkbox" id="paletteRun" checked /> Выполнить сразу</label>
         <label><input type="checkbox" id="paletteRecord" checked /> Записать в историю</label>
         <span class="muted" id="paletteCount"></span>
       </div>
+      <div id="paletteGroups" class="palette-groups"></div>
       <div id="paletteList" class="palette-list"></div>
+      <div class="palette-edit muted" id="paletteEditHint">На команде: ✎ — задать каталог/цвет, 🗑 — удалить.</div>
     </div>
   </div>
 

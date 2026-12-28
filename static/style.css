@@ -195,3 +195,20 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .fm-mark-info { margin-left: auto; font-size: 11px; }
 .badge.fm { background: #28415f; color: #cfe6ff; border: 1px solid #3e6696; }
 .pane .term-wrap.hidden, .pane .fm-wrap.hidden { display: none !important; }
+
+/* Palette groups */
+.palette-groups { display:flex; gap:6px; flex-wrap:wrap; margin: 0 0 10px 0; }
+.pg-chip { background:#111a24; color:var(--text); border:1px solid #2a3a4d; border-radius:999px; padding:4px 10px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:6px; }
+.pg-chip:hover { border-color:#4a6a8f; }
+.pg-chip.sel { background:#1a334d; border-color:var(--accent); }
+.pg-dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex-shrink:0; }
+.pg-cnt { color:var(--muted); font-size:11px; }
+.pg-new { border-style:dashed; color:var(--muted); }
+.pal-item { display:grid; grid-template-columns: 8px minmax(0,1fr) auto; gap:10px; align-items:flex-start; padding: 8px 8px; border-radius: 6px; cursor: pointer; }
+.pal-color { width:8px; min-height:28px; border-radius:4px; align-self:stretch; }
+.pal-main { min-width:0; }
+.pal-meta-line { font-size: 11px; color: var(--muted); margin-top: 4px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.pal-grp { border:1px solid #4da3ff; border-radius:999px; padding:1px 7px; font-size:10px; }
+.pal-actions { display:flex; gap:6px; align-items:center; }
+.btn-xs { padding:2px 6px; font-size:12px; line-height:1.2; }
+.palette-edit { margin-top:8px; font-size:11px; }

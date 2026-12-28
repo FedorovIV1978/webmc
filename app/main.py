@@ -298,7 +298,8 @@ async def api_server_test(request):
 async def api_commands_search(request):
     q = request.query.get("q", "")
     limit = int(request.query.get("limit", "50"))
-    return web.json_response({"items": db.search_commands(q, limit)})
+    group = request.query.get("group", "")
+    return web.json_response({"items": db.search_commands(q, limit, group), "groups": db.list_command_groups()})
 
 
 async def api_commands_record(request):
@@ -308,6 +309,19 @@ async def api_commands_record(request):
     os_type = data.get("os_type", "linux")
     if cmd:
         db.record_command(cmd, server_name, os_type)
+    return web.json_response({"ok": True})
+
+
+async def api_command_delete(request):
+    cid = int(request.match_info["id"])
+    db.delete_command(cid)
+    return web.json_response({"ok": True})
+
+
+async def api_command_update(request):
+    cid = int(request.match_info["id"])
+    data = await request.json()
+    db.update_command_meta(cid, grp=data.get("grp"), color=data.get("color"))
     return web.json_response({"ok": True})
 
 
@@ -848,6 +862,8 @@ def make_app():
     app.router.add_get("/api/servers/{id}/monitor", api_monitor)
     app.router.add_get("/api/commands/search", api_commands_search)
     app.router.add_post("/api/commands/record", api_commands_record)
+    app.router.add_delete("/api/commands/{id}", api_command_delete)
+    app.router.add_put("/api/commands/{id}", api_command_update)
     app.router.add_get("/api/fs/list", api_fs_list)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
