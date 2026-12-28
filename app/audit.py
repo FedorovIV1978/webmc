@@ -269,7 +269,7 @@ def _findings(sections, baselines, server):
 
     opts = _sshd_opts(sections)
     strong_sshd = [
-        ("permitrootlogin", ["no", "prohibit-password"], "high", "PermitRootLogin разрешает прямой вход root"),
+        ("permitrootlogin", ["no", "prohibit-password", "without-password"], "high", "PermitRootLogin разрешает прямой вход root"),
         ("passwordauthentication", ["no"], "high", "В SSH включён вход по паролю"),
         ("permitemptypasswords", ["no"], "critical", "Разрешены пустые пароли в SSH"),
         ("pubkeyauthentication", ["yes"], "high", "Отключена аутентификация по ключу"),
@@ -292,7 +292,7 @@ def _findings(sections, baselines, server):
             add(sev, "sshd", msg, f"{key} {val}", f"{key} {val}",
                 "Проверить /etc/ssh/sshd_config.d/ и выполнить sshd -t перед перезагрузкой sshd.")
 
-    if opts.get("clientaliveinterval") == "0" or "clientaliveinterval" not in opts:
+    if opts.get("clientaliveinterval") == "0":
         add("low", "sshd", "Не задан таймаут неактивных SSH-сессий",
             "ClientAliveInterval=0/не задан", "ClientAliveInterval",
             "Задать ClientAliveInterval 300, ClientAliveCountMax 2.")
