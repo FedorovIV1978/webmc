@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>mc-web console</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <link rel="stylesheet" href="/static/xterm.css" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -123,11 +123,13 @@
           <div class="copy-side-title">Источник (зелёный)</div>
           <div id="copySrcName" class="copy-server-name"></div>
           <label>Путь на источнике<input id="copySrcPath" class="input" placeholder="/etc/nginx/nginx.conf или /var/log/" /></label>
+          <div id="copySrcInfo" class="muted" style="margin-top:6px;min-height:18px;white-space:pre-wrap"></div>
         </div>
         <div class="copy-side dest-side">
           <div class="copy-side-title">Назначение (красный)</div>
           <div id="copyDstName" class="copy-server-name"></div>
           <label>Путь на назначении<input id="copyDstPath" class="input" placeholder="/tmp/" /></label>
+          <div id="copyDstInfo" class="muted" style="margin-top:6px;min-height:18px;white-space:pre-wrap"></div>
         </div>
       </div>
       <div class="form-actions">
@@ -158,8 +160,8 @@
   <!-- Floating server picker (rendered outside transformed gallery) -->
   <div id="serverDropdown" class="server-dropdown hidden"></div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="/static/xterm.min.js"></script>
+  <script src="/static/addon-fit.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -311,10 +311,61 @@ async def api_commands_record(request):
     return web.json_response({"ok": True})
 
 
-# --- file copy (F5) ---
+# --- file manager / copy (F5) ---
 
 def _basename(path):
     return [p for p in path.replace('\\', '/').split('/') if p][-1] if path.replace('\\', '/').strip('/') else ''
+
+
+def _normpath(p):
+    p = (p or '').strip()
+    if not p:
+        return p
+    # keep windows drive roots like C:/ or C:    p = p.replace('\\', '/')
+    # collapse multiple slashes (but not protocol, none here)
+    while '//' in p:
+        p = p.replace('//', '/')
+    # trim trailing slash except root
+    if len(p) > 1 and p.endswith('/'):
+        # keep C:/
+        if not (len(p) == 3 and p[1] == ':'):
+            p = p[:-1]
+    return p
+
+
+def _joinpath(base, name):
+    base = _normpath(base)
+    if not base:
+        return name
+    if base.endswith('/'):
+        return base + name
+    return base + '/' + name
+
+
+def _parentpath(path):
+    p = _normpath(path)
+    if not p or p == '/':
+        return None
+    # windows drive root
+    if len(p) == 3 and p[1] == ':' and p[2] == '/':
+        return None
+    if len(p) == 2 and p[1] == ':':
+        return None
+    parent = p.rsplit('/', 1)[0]
+    if parent == '':
+        parent = '/'
+    # windows "C:" -> "C:/"
+    if len(parent) == 2 and parent[1] == ':':
+        parent = parent + '/'
+    if parent == p:
+        return None
+    return parent
+
+
+def default_fs_root(server):
+    if (server.get('os_type') or 'linux').lower() == 'windows':
+        return 'C:/'
+    return '/'
 
 
 async def make_file_iface(server):
@@ -323,6 +374,36 @@ async def make_file_iface(server):
         return agents.AgentFile(server["agent_id"], "")
     client = await loop.run_in_executor(None, make_ssh_client, server)
     return agents.SSHFile(client, loop)
+
+
+async def api_fs_list(request):
+    server_id = int(request.query.get('server_id', '0'))
+    path = (request.query.get('path') or '').strip()
+    server = db.get_server(server_id)
+    if not server:
+        return web.json_response({'error': 'server not found'}, status=404)
+    if not path:
+        path = default_fs_root(server)
+    path = _normpath(path)
+    iface = await make_file_iface(server)
+    try:
+        entries = await iface.listdir(path)
+        items = []
+        for e in entries:
+            name = e.get('name')
+            if not name or name in ('.', '..'):
+                continue
+            items.append({
+                'name': name,
+                'is_dir': bool(e.get('is_dir')),
+                'size': int(e.get('size') or 0),
+            })
+        items.sort(key=lambda x: (0 if x['is_dir'] else 1, x['name'].lower()))
+        return web.json_response({'path': path, 'parent': _parentpath(path), 'items': items})
+    except Exception as e:
+        return web.json_response({'error': str(e), 'path': path}, status=500)
+    finally:
+        await iface.close()
 
 
 async def async_copy(src_server, dst_server, src_path, dst_path):
@@ -351,25 +432,77 @@ async def async_copy(src_server, dst_server, src_path, dst_path):
                 name = entry["name"]
                 if name in ('.', '..'):
                     continue
-                cs = sp.rstrip('/\\') + '/' + name
-                cd = dp.rstrip('/\\') + '/' + name
+                cs = _joinpath(sp, name)
+                cd = _joinpath(dp, name)
                 if entry.get("is_dir"):
                     await copy_dir(cs, cd)
                 else:
                     await copy_file(cs, cd)
 
         if is_dir:
-            target = dst_path.rstrip('/\\') + '/' + _basename(src_path.rstrip('/\\'))
-            await copy_dir(src_path.rstrip('/\\'), target)
+            target = _joinpath(dst_path, _basename(_normpath(src_path)))
+            await copy_dir(_normpath(src_path), target)
         else:
             dst_is_dir = False
             try:
                 dst_is_dir = (await dst.stat(dst_path))["is_dir"]
             except Exception:
                 pass
-            target = (dst_path.rstrip('/\\') + '/' + _basename(src_path)) if dst_is_dir else dst_path
+            target = _joinpath(dst_path, _basename(src_path)) if dst_is_dir else dst_path
             await copy_file(src_path, target)
         return {"ok": True, "copied_count": len(copied), "target": target}
+    finally:
+        await src.close()
+        await dst.close()
+
+
+async def async_copy_many(src_server, dst_server, src_paths, dst_path):
+    """Copy multiple source paths (files/dirs) into dst_path directory."""
+    src = await make_file_iface(src_server)
+    dst = await make_file_iface(dst_server)
+    copied = []
+    try:
+        # ensure dst exists as dir
+        try:
+            st = await dst.stat(dst_path)
+            if not st.get("is_dir"):
+                raise RuntimeError(f"Целевой путь не является каталогом: {dst_path}")
+        except Exception:
+            # try to create
+            await dst.mkdir(dst_path)
+
+        async def copy_file(sp, dp):
+            parent = dp.replace('\\', '/').rsplit('/', 1)[0] if '/' in dp.replace('\\', '/') else ''
+            if parent:
+                await dst.mkdir(parent)
+            data = await src.read(sp)
+            await dst.write(dp, data)
+            copied.append(dp)
+
+        async def copy_dir(sp, dp):
+            await dst.mkdir(dp)
+            for entry in await src.listdir(sp):
+                name = entry["name"]
+                if name in ('.', '..'):
+                    continue
+                cs = _joinpath(sp, name)
+                cd = _joinpath(dp, name)
+                if entry.get("is_dir"):
+                    await copy_dir(cs, cd)
+                else:
+                    await copy_file(cs, cd)
+
+        for sp in src_paths:
+            sp = _normpath(sp)
+            if not sp:
+                continue
+            st = await src.stat(sp)
+            target = _joinpath(dst_path, _basename(sp))
+            if st.get("is_dir"):
+                await copy_dir(sp, target)
+            else:
+                await copy_file(sp, target)
+        return {"ok": True, "copied_count": len(copied), "target": dst_path, "items": len(src_paths)}
     finally:
         await src.close()
         await dst.close()
@@ -381,15 +514,23 @@ async def api_copy(request):
     dst_id = int(data.get("dst_server_id"))
     src_path = (data.get("src_path") or "").strip()
     dst_path = (data.get("dst_path") or "").strip()
-    if not src_path or not dst_path:
-        return web.json_response({"error": "src_path and dst_path required"}, status=400)
+    src_paths = data.get("src_paths") or []
+    if isinstance(src_paths, str):
+        src_paths = [p.strip() for p in src_paths.splitlines() if p.strip()]
+    src_paths = [str(p).strip() for p in src_paths if str(p).strip()]
+    if (not src_paths and not src_path) or not dst_path:
+        return web.json_response({"error": "src_path/src_paths and dst_path required"}, status=400)
     src = db.get_server(src_id)
     dst = db.get_server(dst_id)
     if not src or not dst:
         return web.json_response({"error": "server not found"}, status=404)
     try:
-        res = await async_copy(src, dst, src_path, dst_path)
-        db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}")
+        if src_paths:
+            res = await async_copy_many(src, dst, src_paths, dst_path)
+            db.audit(src_id, src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}")
+        else:
+            res = await async_copy(src, dst, src_path, dst_path)
+            db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}")
         return web.json_response(res)
     except Exception as e:
         traceback.print_exc()
@@ -707,6 +848,7 @@ def make_app():
     app.router.add_get("/api/servers/{id}/monitor", api_monitor)
     app.router.add_get("/api/commands/search", api_commands_search)
     app.router.add_post("/api/commands/record", api_commands_record)
+    app.router.add_get("/api/fs/list", api_fs_list)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
     return app

@@ -6,6 +6,8 @@
     activePaneId: null,
     sourcePaneId: null,
     destPaneId: null,
+    sourceMark: null, // {paneId, path, items:[], mode}
+    destMark: null,   // {paneId, path}
     screenIndex: 0,
     paletteItems: [],
     paletteSel: 0,
@@ -110,6 +112,12 @@
     renderServerSelects();
     updatePaneHeader(paneId);
     connectPane(paneId);
+    if (pane.fm && pane.fm.open) {
+      const srv = getServer(newId);
+      pane.fm.path = fmDefaultPath(srv);
+      pane.fm.selected = {};
+      loadFM(paneId, pane.fm.path);
+    }
   }
 
   function makeScreen(withPanes=2) {
@@ -129,6 +137,7 @@
       id: paneId, screenId, serverId: serverId || (state.servers[0]?.id || null),
       term: null, fit: null, ws: null, connected: false,
       bufferLine: '', lastCwd: '~',
+      fm: { open:false, path:'', parent:null, entries:[], selected:{}, cursor:0, loading:false, err:'' },
     };
     state.panes[paneId] = pane;
     screen.panes.push(paneId);
@@ -174,6 +183,7 @@
         e.stopPropagation();
         openServerDropdown(e.currentTarget);
       });
+      el.querySelector('.btn-fm').addEventListener('click', (e) => { e.stopPropagation(); toggleFM(paneId); });
       el.querySelector('.btn-mark-src').addEventListener('click', (e) => { e.stopPropagation(); markSource(paneId); });
       el.querySelector('.btn-mark-dst').addEventListener('click', (e) => { e.stopPropagation(); markDest(paneId); });
       el.querySelector('.btn-reconnect').addEventListener('click', (e) => { e.stopPropagation(); connectPane(paneId); });
@@ -204,7 +214,11 @@
       } else {
         try { p.fit?.fit(); p.term.refresh(0, p.term.rows - 1); sendResize(p.id); } catch(e) {}
       }
+      const fmWrap = document.getElementById(`fm-${p.id}`);
+      if (fmWrap) fmWrap.classList.toggle('hidden', !(p.fm && p.fm.open));
+      if (wrap) wrap.classList.toggle('hidden', !!(p.fm && p.fm.open));
     });
+    Object.values(state.panes).forEach(p => { if (p.fm && p.fm.open) renderFM(p.id); });
   }
 
   function renderPane(paneId) {
@@ -213,6 +227,7 @@
     const name = server ? server.name : 'не выбран';
     const host = server ? `${server.username||'root'}@${server.host||''}` : '';
     const active = state.activePaneId === paneId ? 'active' : '';
+    const fmOpen = pane.fm && pane.fm.open;
     return `
       <section class="pane ${active}" data-pane-id="${paneId}" id="pane-${paneId}">
         <div class="pane-header">
@@ -223,17 +238,20 @@
             <span class="pane-badges">
               <span class="badge src ${state.sourcePaneId===paneId?'':'hidden'}" id="badge-src-${paneId}">ОТКУДА</span>
               <span class="badge dst ${state.destPaneId===paneId?'':'hidden'}" id="badge-dst-${paneId}">КУДА</span>
+              <span class="badge fm ${fmOpen?'':'hidden'}" id="badge-fm-${paneId}">ФАЙЛЫ</span>
             </span>
           </div>
           <div class="pane-actions">
             <button type="button" class="pane-server-select" data-pane-id="${paneId}" aria-haspopup="listbox"></button>
+            <button class="btn btn-fm ${fmOpen?'primary':''}" title="Файловый менеджер (Alt+X)">FM</button>
             <button class="btn btn-mark-src" title="Отметить как источник (Alt+V)">SRC</button>
             <button class="btn btn-mark-dst" title="Отметить как назначение (Alt+C)">DST</button>
             <button class="btn btn-reconnect" title="Переподключить">↻</button>
             <button class="btn btn-close-pane" title="Закрыть окно">✕</button>
           </div>
         </div>
-        <div class="term-wrap" id="term-${paneId}"></div>
+        <div class="term-wrap ${fmOpen?'hidden':''}" id="term-${paneId}"></div>
+        <div class="fm-wrap ${fmOpen?'':'hidden'}" id="fm-${paneId}"></div>
       </section>`;
   }
 
@@ -270,19 +288,6 @@
     el.textContent = `Активно: ${server.name} (${server.username||'root'}@${server.host}) — экран ${scr}/${total}`;
   }
 
-  function markSource(paneId) { state.sourcePaneId = paneId; updateMarks(); }
-  function markDest(paneId) { state.destPaneId = paneId; updateMarks(); }
-  function updateMarks() {
-    document.querySelectorAll('.pane').forEach(el => {
-      const id = el.dataset.paneId;
-      el.classList.toggle('source', state.sourcePaneId === id);
-      el.classList.toggle('dest', state.destPaneId === id);
-      const bs = document.getElementById(`badge-src-${id}`);
-      const bd = document.getElementById(`badge-dst-${id}`);
-      if (bs) bs.classList.toggle('hidden', state.sourcePaneId !== id);
-      if (bd) bd.classList.toggle('hidden', state.destPaneId !== id);
-    });
-  }
 
   function applyScreenTransform() {
     screensEl.style.transform = `translateX(-${state.screenIndex * 100}%)`;
@@ -311,17 +316,27 @@
     const wrap = document.getElementById(`term-${paneId}`);
     if (!wrap) return;
     wrap.innerHTML = '';
-    const term = new Terminal({
-      cursorBlink: true,
-      fontSize: 13,
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-      theme: { background: '#000000', foreground: '#d8e2ea' },
-      scrollback: 5000,
-      convertEol: false,
-    });
-    const fit = new FitAddon.FitAddon();
-    term.loadAddon(fit);
-    term.open(wrap);
+    if (!window.Terminal || !window.FitAddon) {
+      wrap.innerHTML = '<div style="color:#ff8888;padding:16px;font:13px monospace;white-space:pre-wrap">Терминал не загружен (xterm.js).\nПроверьте доступ к /static/xterm.min.js и /static/addon-fit.min.js.\nОбновите страницу Ctrl+F5.</div>';
+      return;
+    }
+    let term, fit;
+    try {
+      term = new Terminal({
+        cursorBlink: true,
+        fontSize: 13,
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        theme: { background: '#000000', foreground: '#d8e2ea' },
+        scrollback: 5000,
+        convertEol: false,
+      });
+      fit = new FitAddon.FitAddon();
+      term.loadAddon(fit);
+      term.open(wrap);
+    } catch (e) {
+      wrap.innerHTML = '<div style="color:#ff8888;padding:16px;font:13px monospace;white-space:pre-wrap">Ошибка инициализации терминала: ' + esc(String(e && e.message || e)) + '</div>';
+      return;
+    }
     pane.term = term;
     pane.fit = fit;
     try { fit.fit(); } catch(e) {}
@@ -463,10 +478,11 @@
     sel?.scrollIntoView({block:'nearest'});
   }
 
-  async function runPaletteSelection() {
+  async function runPaletteSelection(useInput) {
+    const inputCmd = ($("paletteInput").value || '').trimEnd();
     const item = state.paletteItems[state.paletteSel];
-    if (!item) return;
-    const cmd = item.cmd;
+    const cmd = (useInput && inputCmd) ? inputCmd : (item ? item.cmd : inputCmd);
+    if (!cmd) return;
     const pane = state.panes[state.activePaneId];
     if (!pane) { alert('Нет активного окна'); return; }
     const run = $("paletteRun").checked;
@@ -566,7 +582,270 @@
     } catch(e) { $("srvMsg").textContent = 'Ошибка: ' + e.message; }
   }
 
+  // ---------- File manager (MC-like, single pane) ----------
+  function fmDefaultPath(server) {
+    if (!server) return '/';
+    return (server.os_type || 'linux').toLowerCase() === 'windows' ? 'C:/' : '/';
+  }
+
+  async function toggleFM(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    pane.fm.open = !pane.fm.open;
+    const wrap = document.getElementById(`term-${pane.id}`);
+    const fmWrap = document.getElementById(`fm-${pane.id}`);
+    const badge = document.getElementById(`badge-fm-${pane.id}`);
+    const btn = document.querySelector(`#pane-${pane.id} .btn-fm`);
+    if (wrap) wrap.classList.toggle('hidden', pane.fm.open);
+    if (fmWrap) fmWrap.classList.toggle('hidden', !pane.fm.open);
+    if (badge) badge.classList.toggle('hidden', !pane.fm.open);
+    if (btn) btn.classList.toggle('primary', pane.fm.open);
+    if (pane.fm.open) {
+      if (!pane.fm.path) {
+        const srv = getServer(pane.serverId);
+        pane.fm.path = fmDefaultPath(srv);
+      }
+      await loadFM(paneId, pane.fm.path);
+    } else {
+      // back to terminal
+      requestAnimationFrame(() => { try { pane.fit?.fit(); pane.term?.focus(); sendResize(pane.id); } catch(e) {} });
+    }
+  }
+
+  async function loadFM(paneId, path) {
+    const pane = state.panes[paneId];
+    if (!pane || !pane.serverId) {
+      if (pane) { pane.fm.err = 'Сначала выберите сервер'; pane.fm.loading = false; renderFM(paneId); }
+      return;
+    }
+    pane.fm.loading = true;
+    pane.fm.err = '';
+    renderFM(paneId);
+    try {
+      const data = await api(`/api/fs/list?server_id=${encodeURIComponent(pane.serverId)}&path=${encodeURIComponent(path||'')}`);
+      pane.fm.path = data.path || path;
+      pane.fm.parent = data.parent || null;
+      pane.fm.entries = data.items || [];
+      pane.fm.selected = {};
+      pane.fm.cursor = 0;
+      pane.fm.loading = false;
+      pane.fm.err = '';
+    } catch (e) {
+      pane.fm.loading = false;
+      pane.fm.err = e.data?.error || e.message || String(e);
+    }
+    renderFM(paneId);
+    if (state.activePaneId === paneId) focusFMList(paneId);
+  }
+
+  function fmJoin(base, name) {
+    const b = (base || '').replace(/\\/g, '/');
+    if (!b) return name;
+    return b.endsWith('/') ? (b + name) : (b + '/' + name);
+  }
+
+  function fmSelectedEntries(pane) {
+    const names = Object.keys(pane.fm.selected || {}).filter(k => pane.fm.selected[k]);
+    const byName = {};
+    pane.fm.entries.forEach(e => byName[e.name] = e);
+    return names.map(n => byName[n]).filter(Boolean);
+  }
+
+  function fmSelectedPaths(pane) {
+    return fmSelectedEntries(pane).map(e => fmJoin(pane.fm.path, e.name));
+  }
+
+  function updateMarks() {
+    document.querySelectorAll('.pane').forEach(el => {
+      const id = el.dataset.paneId;
+      el.classList.toggle('source', state.sourcePaneId === id);
+      el.classList.toggle('dest', state.destPaneId === id);
+      const bs = document.getElementById(`badge-src-${id}`);
+      const bd = document.getElementById(`badge-dst-${id}`);
+      if (bs) bs.classList.toggle('hidden', state.sourcePaneId !== id);
+      if (bd) bd.classList.toggle('hidden', state.destPaneId !== id);
+    });
+  }
+
+  function markSource(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    state.sourcePaneId = paneId;
+    if (pane.fm && pane.fm.open) {
+      const sel = fmSelectedPaths(pane);
+      if (sel.length > 0) {
+        state.sourceMark = { paneId, path: pane.fm.path, items: sel, mode: 'selected' };
+      } else {
+        state.sourceMark = { paneId, path: pane.fm.path, items: [], mode: 'dir' };
+      }
+    } else {
+      state.sourceMark = { paneId, path: '', items: [], mode: 'dir' };
+    }
+    updateMarks(); updateActiveContext();
+  }
+
+  function markDest(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane) return;
+    state.destPaneId = paneId;
+    if (pane.fm && pane.fm.open) {
+      state.destMark = { paneId, path: pane.fm.path };
+    } else {
+      state.destMark = { paneId, path: '' };
+    }
+    updateMarks(); updateActiveContext();
+  }
+
+  function markSourceFiles(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane || !pane.fm) return;
+    const files = pane.fm.entries.filter(e => !e.is_dir).map(e => fmJoin(pane.fm.path, e.name));
+    state.sourcePaneId = paneId;
+    state.sourceMark = { paneId, path: pane.fm.path, items: files, mode: 'files' };
+    updateMarks(); updateActiveContext();
+    renderFM(paneId);
+  }
+
+  function markSourceDir(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane || !pane.fm) return;
+    state.sourcePaneId = paneId;
+    state.sourceMark = { paneId, path: pane.fm.path, items: [], mode: 'dir' };
+    updateMarks(); updateActiveContext();
+    renderFM(paneId);
+  }
+
+  function markSourceSelected(paneId) {
+    const pane = state.panes[paneId];
+    if (!pane || !pane.fm) return;
+    const sel = fmSelectedPaths(pane);
+    if (!sel.length) { alert('Сначала выделите объекты (клик/пробел по строкам).'); return; }
+    state.sourcePaneId = paneId;
+    state.sourceMark = { paneId, path: pane.fm.path, items: sel, mode: 'selected' };
+    updateMarks(); updateActiveContext();
+    renderFM(paneId);
+  }
+
+  function renderFM(paneId) {
+    const pane = state.panes[paneId];
+    const wrap = document.getElementById(`fm-${paneId}`);
+    if (!pane || !wrap) return;
+    const fm = pane.fm;
+    const selCount = Object.keys(fm.selected || {}).filter(k => fm.selected[k]).length;
+    const srcMark = (state.sourcePaneId === paneId && state.sourceMark) ? state.sourceMark : null;
+    const dstMark = (state.destPaneId === paneId && state.destMark) ? state.destMark : null;
+    const markInfo = srcMark
+      ? (srcMark.mode === 'selected' ? `источник: ${srcMark.items.length} объект(ов)` : srcMark.mode === 'files' ? `источник: только файлы (${srcMark.items.length})` : `источник: весь каталог`)
+      : (dstMark ? 'назначение: текущий каталог' : '');
+
+    wrap.innerHTML = `
+      <div class="fm">
+        <div class="fm-bar">
+          <button class="btn fm-up" title="Вверх">↑</button>
+          <button class="btn fm-refresh" title="Обновить">↻</button>
+          <input class="input fm-path" value="${esc(fm.path||'')}" spellcheck="false" />
+          <button class="btn fm-go">Открыть</button>
+        </div>
+        <div class="fm-bar fm-bar2">
+          <button class="btn fm-mark-dir ${srcMark && srcMark.mode==='dir'?'primary':''}" title="Отметить текущий каталог как источник (весь каталог)">SRC: весь каталог</button>
+          <button class="btn fm-mark-files ${srcMark && srcMark.mode==='files'?'primary':''}" title="Отметить все файлы текущего каталога как источник">SRC: только файлы</button>
+          <button class="btn fm-mark-sel ${srcMark && srcMark.mode==='selected'?'primary':''}" title="Отметить выделенные объекты как источник">SRC: выделенное</button>
+          <button class="btn fm-mark-dst ${dstMark?'danger':''}" title="Отметить текущий каталог как назначение">DST: сюда</button>
+          <span class="muted fm-mark-info">${esc(markInfo)}</span>
+        </div>
+        <div class="fm-meta">
+          <span class="muted">${esc(fm.path||'')}</span>
+          <span class="muted">${selCount ? ('выделено: ' + selCount) : ''}</span>
+        </div>
+        <div class="fm-list" tabindex="0">
+          ${fm.loading ? '<div class="fm-msg muted">Загрузка...</div>' : ''}
+          ${fm.err ? `<div class="fm-msg err">${esc(fm.err)}</div>` : ''}
+          ${(!fm.loading && !fm.err) ? fm.entries.map((e, i) => {
+            const sel = !!fm.selected[e.name];
+            const cur = i === fm.cursor;
+            const size = e.is_dir ? '<DIR>' : fmtSize(e.size);
+            return `
+              <div class="fm-row ${sel?'sel':''} ${cur?'cur':''}" data-idx="${i}" data-name="${esc(e.name)}" data-dir="${e.is_dir?'1':'0'}">
+                <span class="fm-check">${sel ? '☑' : '☐'}</span>
+                <span class="fm-icon">${e.is_dir ? '📁' : '📄'}</span>
+                <span class="fm-name">${esc(e.name)}</span>
+                <span class="fm-size">${esc(size)}</span>
+              </div>`;
+          }).join('') : ''}
+          ${(!fm.loading && !fm.err && !fm.entries.length) ? '<div class="fm-msg muted">Пусто</div>' : ''}
+        </div>
+        <div class="fm-hint muted">Enter — открыть каталог · Backspace — вверх · Пробел/клик по ☐ — выделить · Alt+V источник · Alt+C назначение · F5 копировать · Alt+X терминал</div>
+      </div>`;
+
+    wrap.querySelector('.fm-up').addEventListener('click', (e) => { e.stopPropagation(); if (fm.parent) loadFM(paneId, fm.parent); });
+    wrap.querySelector('.fm-refresh').addEventListener('click', (e) => { e.stopPropagation(); loadFM(paneId, fm.path); });
+    wrap.querySelector('.fm-go').addEventListener('click', (e) => { e.stopPropagation(); loadFM(paneId, wrap.querySelector('.fm-path').value.trim()); });
+    wrap.querySelector('.fm-path').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); loadFM(paneId, e.currentTarget.value.trim()); }
+      e.stopPropagation();
+    });
+    wrap.querySelector('.fm-mark-dir').addEventListener('click', (e) => { e.stopPropagation(); markSourceDir(paneId); });
+    wrap.querySelector('.fm-mark-files').addEventListener('click', (e) => { e.stopPropagation(); markSourceFiles(paneId); });
+    wrap.querySelector('.fm-mark-sel').addEventListener('click', (e) => { e.stopPropagation(); markSourceSelected(paneId); });
+    wrap.querySelector('.fm-mark-dst').addEventListener('click', (e) => { e.stopPropagation(); markDest(paneId); renderFM(paneId); });
+
+    wrap.querySelectorAll('.fm-row').forEach(row => {
+      row.addEventListener('click', (e) => {
+        e.stopPropagation(); setActivePane(paneId);
+        const idx = Number(row.dataset.idx);
+        fm.cursor = idx;
+        const name = row.dataset.name;
+        // toggle selection on checkbox area or ctrl-click; plain click selects row and toggles
+        if (e.ctrlKey || e.metaKey || e.target.classList.contains('fm-check')) {
+          fm.selected[name] = !fm.selected[name];
+        } else {
+          // single click: toggle selection
+          fm.selected[name] = !fm.selected[name];
+        }
+        renderFM(paneId);
+      });
+      row.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        const idx = Number(row.dataset.idx);
+        const ent = fm.entries[idx];
+        if (ent && ent.is_dir) loadFM(paneId, fmJoin(fm.path, ent.name));
+      });
+    });
+
+    const list = wrap.querySelector('.fm-list');
+    list.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); fm.cursor = Math.min(fm.cursor + 1, fm.entries.length - 1); renderFM(paneId); focusFMList(paneId); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); fm.cursor = Math.max(fm.cursor - 1, 0); renderFM(paneId); focusFMList(paneId); }
+      else if (e.key === 'Enter') {
+        e.preventDefault();
+        const ent = fm.entries[fm.cursor];
+        if (ent && ent.is_dir) loadFM(paneId, fmJoin(fm.path, ent.name));
+      }
+      else if (e.key === 'Backspace') { e.preventDefault(); if (fm.parent) loadFM(paneId, fm.parent); }
+      else if (e.key === ' ') {
+        e.preventDefault();
+        const ent = fm.entries[fm.cursor];
+        if (ent) { fm.selected[ent.name] = !fm.selected[ent.name]; renderFM(paneId); focusFMList(paneId); }
+      }
+    });
+  }
+
+  function focusFMList(paneId) {
+    const list = document.querySelector(`#fm-${paneId} .fm-list`);
+    if (list) { list.focus({preventScroll:true}); const cur = list.querySelector('.fm-row.cur'); cur?.scrollIntoView({block:'nearest'}); }
+  }
+
+  function fmtSize(n) {
+    n = Number(n||0);
+    if (n < 1024) return n + ' B';
+    if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
+    if (n < 1024*1024*1024) return (n/1024/1024).toFixed(1) + ' MB';
+    return (n/1024/1024/1024).toFixed(1) + ' GB';
+  }
+
   // ---------- Copy (F5) ----------
+  let copyPayload = null;
+
   function openCopy() {
     const src = state.panes[state.sourcePaneId];
     const dst = state.panes[state.destPaneId];
@@ -578,10 +857,37 @@
     const dServer = getServer(dst.serverId);
     if (!sServer || !dServer) { alert('У источника/назначения должен быть выбран сервер.'); return; }
     $("copySub").textContent = `${sServer.name} → ${dServer.name}`;
-    $("copySrcName").textContent = `${sServer.name} (${sServer.username||'root'}@${sServer.host})`;
-    $("copyDstName").textContent = `${dServer.name} (${dServer.username||'root'}@${dServer.host})`;
-    if (!$("copySrcPath").value) $("copySrcPath").value = '';
-    if (!$("copyDstPath").value) $("copyDstPath").value = '/tmp/';
+    $("copySrcName").textContent = `${sServer.name} (${sServer.username||'root'}@${sServer.host||sServer.type||''})`;
+    $("copyDstName").textContent = `${dServer.name} (${dServer.username||'root'}@${dServer.host||dServer.type||''})`;
+
+    const sm = (state.sourceMark && state.sourceMark.paneId === src.id) ? state.sourceMark : null;
+    const dm = (state.destMark && state.destMark.paneId === dst.id) ? state.destMark : null;
+    copyPayload = { src_paths: null, mode: 'path' };
+
+    if (sm && (sm.mode === 'selected' || sm.mode === 'files') && sm.items && sm.items.length) {
+      $("copySrcPath").value = sm.path || '';
+      $("copySrcInfo").textContent = (sm.mode === 'files' ? 'Только файлы из каталога: ' : 'Выделенные объекты: ') + sm.items.length + '\n' + sm.items.slice(0, 8).join('\n') + (sm.items.length > 8 ? '\n... и ещё ' + (sm.items.length - 8) : '');
+      copyPayload.src_paths = sm.items.slice();
+      copyPayload.mode = sm.mode;
+    } else if (sm && sm.mode === 'dir' && sm.path) {
+      $("copySrcPath").value = sm.path;
+      $("copySrcInfo").textContent = 'Будет скопирован весь каталог: ' + sm.path;
+      copyPayload.src_paths = null;
+      copyPayload.mode = 'dir';
+    } else {
+      // fallback: keep previous value or empty
+      if (!$("copySrcPath").value && src.fm && src.fm.path) $("copySrcPath").value = src.fm.path;
+      $("copySrcInfo").textContent = '';
+    }
+
+    if (dm && dm.path) {
+      $("copyDstPath").value = dm.path;
+      $("copyDstInfo").textContent = 'Каталог назначения из файлового менеджера';
+    } else {
+      if (!$("copyDstPath").value) $("copyDstPath").value = dst.fm && dst.fm.path ? dst.fm.path : '/tmp/';
+      $("copyDstInfo").textContent = '';
+    }
+
     $("copyMsg").textContent = '';
     $("copyOverlay").classList.remove('hidden');
     $("copySrcPath").focus();
@@ -598,23 +904,31 @@
       src_path: $("copySrcPath").value.trim(),
       dst_path: $("copyDstPath").value.trim(),
     };
-    if (!body.src_path || !body.dst_path) { $("copyMsg").textContent = 'Укажите оба пути'; return; }
+    if (copyPayload && copyPayload.src_paths && copyPayload.src_paths.length) {
+      body.src_paths = copyPayload.src_paths;
+      // keep src_path as context only; backend will use src_paths
+    }
+    if ((!body.src_path && !(body.src_paths && body.src_paths.length)) || !body.dst_path) { $("copyMsg").textContent = 'Укажите источник и назначение'; return; }
     $("copyMsg").textContent = 'Копирование...';
     try {
       const res = await api('/api/copy', {method:'POST', body: JSON.stringify(body)});
       $("copyMsg").textContent = res.ok ? `Готово. Скопировано объектов: ${res.copied_count}. Цель: ${res.target}` : ('Ошибка: ' + (res.error||''));
+      // refresh FM on destination pane if open
+      if (dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
+      if (src.fm && src.fm.open) loadFM(src.id, src.fm.path);
     } catch(e) {
       $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message);
     }
   }
 
   function swapCopy() {
-    const a = $("copySrcPath").value;
-    $("copySrcPath").value = $("copyDstPath").value;
-    $("copyDstPath").value = a;
     const sp = state.sourcePaneId;
     state.sourcePaneId = state.destPaneId;
     state.destPaneId = sp;
+    const sm = state.sourceMark;
+    state.sourceMark = state.destMark ? { paneId: state.sourcePaneId, path: state.destMark.path, items: [], mode: 'dir' } : null;
+    state.destMark = sm ? { paneId: state.destPaneId, path: sm.path || (sm.items && sm.items[0] ? sm.items[0] : '') } : null;
+    copyPayload = null;
     updateMarks();
     openCopy();
   }
@@ -764,7 +1078,7 @@
     $("paletteInput").addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown') { e.preventDefault(); movePalette(1); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); movePalette(-1); }
-      else if (e.key === 'Enter') { e.preventDefault(); runPaletteSelection(); }
+      else if (e.key === 'Enter') { e.preventDefault(); runPaletteSelection(true); }
       else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
     });
 
@@ -832,6 +1146,12 @@
         if (screen) createPane(screen.id, getServer(state.panes[state.activePaneId]?.serverId)?.id || state.servers[0]?.id || null);
         return;
       }
+      // Alt+X - toggle file manager
+      if (e.altKey && (e.key === 'x' || e.key === 'X' || e.key === 'ч' || e.key === 'Ч')) {
+        e.preventDefault(); e.stopPropagation();
+        if (state.activePaneId) toggleFM(state.activePaneId);
+        return;
+      }
       // Escape closes side/copy/servers when open
       if (e.key === 'Escape') {
         if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
@@ -842,15 +1162,22 @@
   }
 
   async function init() {
-    bindUI();
-    await loadServers();
-    // create initial screen with 2 panes
-    makeScreen(2);
-    // if we have more than 1 server, assign second pane to second server
-    const screen = state.screens[0];
-    if (screen && screen.panes[1] && state.servers[1]) {
-      state.panes[screen.panes[1]].serverId = state.servers[1].id;
-      renderScreens();
+    try {
+      bindUI();
+      await loadServers();
+      // create initial screen with 2 panes
+      makeScreen(2);
+      // if we have more than 1 server, assign second pane to second server
+      const screen = state.screens[0];
+      if (screen && screen.panes[1] && state.servers[1]) {
+        state.panes[screen.panes[1]].serverId = state.servers[1].id;
+        renderScreens();
+      }
+    } catch (e) {
+      console.error('mc-web init failed', e);
+      const ctx = $("activeContext");
+      if (ctx) ctx.textContent = 'Ошибка инициализации: ' + (e && e.message || e);
+      try { makeScreen(1); } catch(_) {}
     }
   }
 
