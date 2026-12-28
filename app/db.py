@@ -1,5 +1,6 @@
 import sqlite3
 import hashlib
+import json
 import time
 import os
 
@@ -76,6 +77,51 @@ def init_db():
         action TEXT,
         detail TEXT
     )""")
+    # --- security audit (stage 1: read-only collectors + fingerprints) ---
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS audit_baselines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        server_id INTEGER NOT NULL,
+        section TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER,
+        run_id INTEGER,
+        UNIQUE(server_id, section)
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS audit_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER,
+        server_id INTEGER,
+        server_name TEXT,
+        ok INTEGER DEFAULT 1,
+        elapsed_ms INTEGER DEFAULT 0,
+        summary_json TEXT DEFAULT '{}',
+        sections_json TEXT DEFAULT '',
+        error TEXT DEFAULT ''
+    )""")
+    try:
+        cur.execute("ALTER TABLE audit_runs ADD COLUMN sections_json TEXT DEFAULT ''")
+    except Exception:
+        pass
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS audit_findings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER,
+        server_id INTEGER,
+        ts INTEGER,
+        severity TEXT,
+        category TEXT,
+        title TEXT,
+        detail TEXT DEFAULT '',
+        evidence TEXT DEFAULT '',
+        recommendation TEXT DEFAULT '',
+        auto_fix_allowed INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'open'
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_runs_server ON audit_runs(server_id, ts DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_findings_run ON audit_findings(run_id)")
     conn.commit()
     conn.close()
 
@@ -234,3 +280,98 @@ def audit(server_id, server_name, action, detail=""):
                  (int(time.time()), server_id, server_name, action, detail))
     conn.commit()
     conn.close()
+
+
+# --- security audit helpers ---
+
+def get_baselines(server_id):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM audit_baselines WHERE server_id=? ORDER BY section", (server_id,))
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def save_baseline(server_id, section, fingerprint, content, run_id):
+    conn = get_conn()
+    conn.execute("""INSERT INTO audit_baselines (server_id, section, fingerprint, content, updated_at, run_id)
+                    VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(server_id, section) DO UPDATE SET
+                      fingerprint=excluded.fingerprint, content=excluded.content,
+                      updated_at=excluded.updated_at, run_id=excluded.run_id""",
+                 (server_id, section, fingerprint, content, int(time.time()), run_id))
+    conn.commit()
+    conn.close()
+
+
+def create_audit_run(server_id, server_name, ok=1, elapsed_ms=0, summary=None, error="", sections=None):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""INSERT INTO audit_runs (ts,server_id,server_name,ok,elapsed_ms,summary_json,sections_json,error)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (int(time.time()), server_id, server_name, int(ok), int(elapsed_ms),
+                 json.dumps(summary or {}, ensure_ascii=False),
+                 json.dumps(sections or {}, ensure_ascii=False), error or ""))
+    rid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return rid
+
+
+def save_findings(run_id, server_id, findings):
+    conn = get_conn()
+    ts = int(time.time())
+    for f in findings:
+        conn.execute("""INSERT INTO audit_findings
+                        (run_id,server_id,ts,severity,category,title,detail,evidence,recommendation,auto_fix_allowed,status)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                     (run_id, server_id, ts, f.get("severity", "info"), f.get("category", ""),
+                      f.get("title", ""), f.get("detail", ""), f.get("evidence", ""),
+                      f.get("recommendation", ""), 1 if f.get("auto_fix_allowed") else 0,
+                      f.get("status", "open")))
+    conn.commit()
+    conn.close()
+
+
+def get_audit_run(run_id):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM audit_runs WHERE id=?", (run_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return None
+    run = dict(row)
+    try:
+        run["summary"] = json.loads(run.get("summary_json") or "{}")
+    except Exception:
+        run["summary"] = {}
+    try:
+        run["sections_raw"] = json.loads(run.get("sections_json") or "{}")
+    except Exception:
+        run["sections_raw"] = {}
+    cur.execute("SELECT * FROM audit_findings WHERE run_id=? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, id",
+                (run_id,))
+    run["findings"] = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return run
+
+
+def list_audit_runs(server_id=None, limit=30):
+    conn = get_conn()
+    cur = conn.cursor()
+    if server_id:
+        cur.execute("SELECT * FROM audit_runs WHERE server_id=? ORDER BY id DESC LIMIT ?", (server_id, limit))
+    else:
+        cur.execute("SELECT * FROM audit_runs ORDER BY id DESC LIMIT ?", (limit,))
+    rows = []
+    for r in cur.fetchall():
+        d = dict(r)
+        try:
+            d["summary"] = json.loads(d.get("summary_json") or "{}")
+        except Exception:
+            d["summary"] = {}
+        rows.append(d)
+    conn.close()
+    return rows

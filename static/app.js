@@ -1150,6 +1150,157 @@
     }
   }
 
+  // ---------- Security audit (read-only) ----------
+  let auditReport = null;
+  let auditFilter = '';
+
+  function openAudit() {
+    const sel = $("auditServer");
+    const active = state.panes[state.activePaneId];
+    const activeId = active ? String(active.serverId) : '';
+    sel.innerHTML = state.servers.map(s =>
+      `<option value="${s.id}">${esc(s.name)}${s.type === 'agent' ? ' [агент]' : ''}</option>`).join('');
+    if (activeId) sel.value = activeId;
+    $("auditOverlay").classList.remove('hidden');
+    $("auditStatus").textContent = '';
+    loadAuditHistory();
+  }
+  function closeAudit() { $("auditOverlay").classList.add('hidden'); focusActiveTerm(); }
+
+  async function runAudit() {
+    const sid = Number($("auditServer").value);
+    if (!sid) { alert('Выберите сервер'); return; }
+    $("auditStatus").textContent = 'Сбор данных (только чтение)...';
+    $("auditBody").innerHTML = '<div class="muted">Собираем отпечатки и проверки на сервере...</div>';
+    try {
+      const res = await api('/api/audit/run', {
+        method: 'POST',
+        body: JSON.stringify({server_id: sid, accept_baseline: $("auditAcceptRun").checked}),
+      });
+      auditReport = res;
+      auditFilter = '';
+      $("auditStatus").textContent = `${res.server_name}: ${res.elapsed_ms} мс · находок ${res.findings.length} · отпечатков ${Object.keys(res.sections).length}`;
+      renderAudit();
+      loadAuditHistory();
+    } catch(e) {
+      $("auditStatus").textContent = '';
+      $("auditBody").innerHTML = `<div class="muted err">Ошибка: ${esc(e.data?.error || e.message)}</div>`;
+    }
+  }
+
+  async function acceptAuditBaseline() {
+    if (!auditReport) { alert('Сначала проведите аудит'); return; }
+    const sid = Number($("auditServer").value);
+    if (sid !== auditReport.server_id) { alert('Сервер в отчёте не совпадает с выбранным'); return; }
+    if (!confirm('Принять текущие отпечатки как новую базу (это снимет тревоги по изменённым секциям)?')) return;
+    try {
+      const res = await api('/api/audit/accept', {method:'POST', body: JSON.stringify({server_id: sid, run_id: auditReport.run_id})});
+      $("auditStatus").textContent = 'Отпечатки приняты: ' + res.accepted.length + ' секций';
+      await runAudit();
+    } catch(e) { alert('Ошибка: ' + (e.data?.error || e.message)); }
+  }
+
+  async function loadAuditHistory() {
+    const sid = Number($("auditServer").value);
+    if (!sid) return;
+    try {
+      const data = await api(`/api/audit/runs?server_id=${sid}&limit=8`);
+      const box = $("auditHistory");
+      if (!box) return;
+      box.innerHTML = (data.runs || []).map(r => {
+        const s = r.summary?.counts || {};
+        const badge = (s.critical ? `<span class="sev critical">${s.critical}</span>` : '') +
+                      (s.high ? `<span class="sev high">${s.high}</span>` : '') +
+                      (s.medium ? `<span class="sev medium">${s.medium}</span>` : '');
+        return `<button class="audit-hist-item" data-run="${r.id}">#${r.id} · ${new Date(r.ts*1000).toLocaleString()} · ${badge || '<span class="muted">чисто</span>'}</button>`;
+      }).join('') || '<span class="muted">запусков пока нет</span>';
+      box.querySelectorAll('[data-run]').forEach(b => b.addEventListener('click', () => openAuditReport(Number(b.dataset.run))));
+    } catch(e) {}
+  }
+
+  async function openAuditReport(runId) {
+    try {
+      const r = await api('/api/audit/report/' + runId);
+      auditReport = {
+        run_id: r.id, server_id: r.server_id, server_name: r.server_name,
+        findings: r.findings || [], sections: r.summary?.sections || {},
+        counts: r.summary?.counts || {}, elapsed_ms: r.elapsed_ms,
+      };
+      auditFilter = '';
+      $("auditStatus").textContent = `Запуск #${r.id} · ${r.server_name}`;
+      renderAudit();
+    } catch(e) { alert('Ошибка: ' + e.message); }
+  }
+
+  function renderAudit() {
+    const rep = auditReport;
+    if (!rep) return;
+    const c = rep.counts || {};
+    const sec = rep.sections || {};
+    const changed = Object.values(sec).filter(x => x.status === 'changed').length;
+    const news = Object.values(sec).filter(x => x.status === 'new').length;
+    const sevOrder = ['all','critical','high','medium','low'];
+    const findings = (rep.findings || []).filter(f => !auditFilter || f.severity === auditFilter);
+    $("auditBody").innerHTML = `
+      <div class="audit-summary">
+        <span class="sev critical">critical ${c.critical||0}</span>
+        <span class="sev high">high ${c.high||0}</span>
+        <span class="sev medium">medium ${c.medium||0}</span>
+        <span class="sev low">low ${c.low||0}</span>
+        <span class="muted">изменённых отпечатков: ${changed} · новых: ${news}</span>
+        ${rep.collect_error ? `<span class="sev medium" title="${esc(rep.collect_error)}">предупреждение сбора</span>` : ''}
+      </div>
+      <div class="audit-cols">
+        <div class="audit-pane">
+          <div class="audit-tabs">
+            ${sevOrder.map(s => `<button class="btn btn-xs ${auditFilter===s?'primary':''}" data-af="${s}">${s==='all'?'Все':s}</button>`).join('')}
+            <span class="muted">${findings.length} находок</span>
+          </div>
+          <div class="audit-findings">
+            ${findings.map(f => `
+              <div class="audit-finding">
+                <div class="af-head"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span>
+                  <b>${esc(f.title)}</b>
+                  <span class="muted">${esc(f.category)}</span>
+                  ${f.auto_fix_allowed ? '<span class="sev low">в белом списке</span>' : ''}
+                </div>
+                ${f.detail ? `<div class="af-detail">${esc(f.detail)}</div>` : ''}
+                ${f.evidence ? `<pre class="af-evidence">${esc(f.evidence)}</pre>` : ''}
+                ${f.recommendation ? `<div class="af-rec">→ ${esc(f.recommendation)}</div>` : ''}
+              </div>`).join('') || '<div class="muted" style="padding:10px">Находок нет</div>'}
+          </div>
+        </div>
+        <div class="audit-pane">
+          <h3>Отпечатки секций</h3>
+          <table class="table">
+            <thead><tr><th>Секция</th><th>Статус</th><th>SHA-256</th><th></th></tr></thead>
+            <tbody>
+              ${Object.entries(sec).sort().map(([name, v]) => `
+                <tr>
+                  <td>${esc(name)}</td>
+                  <td><span class="audit-st ${esc(v.status)}">${v.status==='unchanged'?'без изм.':v.status==='changed'?'ИЗМЕНИЛСЯ':v.status==='volatile'?'журнал':'новый'}</span></td>
+                  <td class="muted mono">${esc((v.fingerprint||'').slice(0,12))}</td>
+                  <td>${v.diff ? `<button class="btn btn-xs" data-diff="${esc(name)}">diff</button>` : ''}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+          <pre class="pre audit-diff hidden" id="auditDiff"></pre>
+          <h3>История запусков</h3>
+          <div id="auditHistory" class="audit-history"></div>
+        </div>
+      </div>`;
+    $("auditBody").querySelectorAll('[data-af]').forEach(b => b.addEventListener('click', () => {
+      auditFilter = b.dataset.af === 'all' ? '' : b.dataset.af;
+      renderAudit();
+    }));
+    $("auditBody").querySelectorAll('[data-diff]').forEach(b => b.addEventListener('click', () => {
+      const pre = $("auditDiff");
+      pre.textContent = sec[b.dataset.diff]?.diff || '(нет diff)';
+      pre.classList.remove('hidden');
+    }));
+    loadAuditHistory();
+  }
+
   function focusActiveTerm() {
     const pane = state.panes[state.activePaneId];
     if (pane?.term) try { pane.term.focus(); } catch(e) {}
@@ -1187,12 +1338,18 @@
     $("sideClose").addEventListener('click', closeSide);
     $("sideRefresh").addEventListener('click', refreshSide);
 
+    $("btnAudit").addEventListener('click', openAudit);
+    $("auditClose").addEventListener('click', closeAudit);
+    $("auditRun").addEventListener('click', runAudit);
+    $("auditAccept").addEventListener('click', acceptAuditBaseline);
+    $("auditServer").addEventListener('change', () => { auditReport = null; $("auditBody").innerHTML = 'Выберите сервер и нажмите «Провести аудит».'; loadAuditHistory(); });
+
     $("copyClose").addEventListener('click', closeCopy);
     $("copyRun").addEventListener('click', runCopy);
     $("copySwap").addEventListener('click', swapCopy);
 
     // close overlays on background click
-    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay"].forEach(id => {
       $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.add('hidden'); });
     });
 
@@ -1249,6 +1406,7 @@
         if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }
         else if (!$("serversOverlay").classList.contains('hidden')) { closeServers(); e.preventDefault(); }
+        else if (!$("auditOverlay").classList.contains('hidden')) { closeAudit(); e.preventDefault(); }
       }
     }, true);
   }

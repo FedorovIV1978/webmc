@@ -13,6 +13,7 @@ import paramiko
 
 import db
 import agents
+import audit
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -807,6 +808,93 @@ async def api_monitor(request):
         return web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
+# --- security audit (stage 1: read-only collection + fingerprints) ---
+
+async def api_audit_run(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    accept = bool(data.get("accept_baseline", False))
+    server = db.get_server(sid)
+    if not server:
+        return web.json_response({"ok": False, "error": "server not found"}, status=404)
+    t0 = time.time()
+    sections, err = await audit.collect(server, ssh_exec, agent_exec)
+    if not sections:
+        return web.json_response({"ok": False, "error": err or "сбор данных не удался"}, status=500)
+    baselines = db.get_baselines(sid)
+    base_sections = {b["section"] for b in baselines}
+    status = audit.section_status(sections, baselines)
+    findings = audit.analyze(sections, baselines, server)
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    to_save = list(sections.keys()) if accept else [k for k in sections if k not in base_sections]
+    elapsed_ms = int((time.time() - t0) * 1000)
+    summary = {
+        "counts": counts,
+        "total": len(findings),
+        "initialized": to_save,
+        "accepted": accept,
+        "first_run": not bool(baselines),
+        "sections": {k: {"fingerprint": v["fingerprint"], "status": v["status"]} for k, v in status.items()},
+    }
+    rid = db.create_audit_run(sid, server["name"], ok=1, elapsed_ms=elapsed_ms,
+                              summary=summary, error=err, sections=sections)
+    for name in to_save:
+        db.save_baseline(sid, name, status[name]["fingerprint"],
+                         audit.canon(sections[name]), rid)
+    db.save_findings(rid, sid, findings)
+    db.audit(sid, server["name"], "audit:run",
+             f"{len(findings)} findings, {len(to_save)} baselines, {elapsed_ms}ms")
+    return web.json_response({
+        "ok": True, "run_id": rid, "server_id": sid, "server_name": server["name"],
+        "elapsed_ms": elapsed_ms, "collect_error": err,
+        "first_run": summary["first_run"], "initialized": to_save,
+        "accepted": accept, "counts": counts, "sections": status, "findings": findings,
+    })
+
+
+async def api_audit_accept(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    rid = int(data.get("run_id") or 0)
+    server = db.get_server(sid)
+    run = db.get_audit_run(rid) if rid else db.list_audit_runs(sid, 1)[0] if sid else None
+    if not server or not run or run.get("server_id") != sid:
+        return web.json_response({"ok": False, "error": "run/server not found"}, status=404)
+    sections = run.get("sections_raw") or {}
+    if not sections:
+        return web.json_response({"ok": False, "error": "в запуске нет снимка секций"}, status=400)
+    for name, text in sections.items():
+        db.save_baseline(sid, name, audit.fingerprint(text), audit.canon(text), run["id"])
+    db.audit(sid, server["name"], "audit:accept", f"приняты отпечатки из запуска #{run['id']}")
+    return web.json_response({"ok": True, "accepted": sorted(sections.keys()), "run_id": run["id"]})
+
+
+async def api_audit_report(request):
+    rid = int(request.match_info["id"])
+    run = db.get_audit_run(rid)
+    if not run:
+        return web.json_response({"error": "not found"}, status=404)
+    run.pop("sections_raw", None)
+    return web.json_response(run)
+
+
+async def api_audit_runs(request):
+    sid = request.query.get("server_id")
+    limit = min(int(request.query.get("limit", "30")), 100)
+    runs = db.list_audit_runs(int(sid) if sid else None, limit)
+    for r in runs:
+        r.pop("sections_json", None)
+    return web.json_response({"runs": runs, "baselines": db.get_baselines(int(sid)) if sid else []})
+
+
 async def index(request):
     return web.FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
@@ -866,6 +954,10 @@ def make_app():
     app.router.add_put("/api/commands/{id}", api_command_update)
     app.router.add_get("/api/fs/list", api_fs_list)
     app.router.add_post("/api/copy", api_copy)
+    app.router.add_post("/api/audit/run", api_audit_run)
+    app.router.add_post("/api/audit/accept", api_audit_accept)
+    app.router.add_get("/api/audit/runs", api_audit_runs)
+    app.router.add_get("/api/audit/report/{id}", api_audit_report)
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
     return app
 

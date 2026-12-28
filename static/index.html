@@ -28,6 +28,7 @@
         <button class="btn" id="btnServices" title="Сервисы (активное окно)">Сервисы</button>
         <button class="btn" id="btnMonitor" title="Мониторинг (активное окно)">Мониторинг</button>
         <button class="btn" id="btnLogs" title="Логи (активное окно)">Логи</button>
+        <button class="btn" id="btnAudit" title="Аудит безопасности (только чтение)">Аудит</button>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
       </div>
@@ -156,6 +157,29 @@
         </div>
       </div>
       <div id="sideBody" class="side-body"></div>
+    </div>
+  </div>
+
+  <!-- Security audit modal -->
+  <div id="auditOverlay" class="overlay hidden">
+    <div class="modal audit-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Аудит безопасности</div>
+          <div class="modal-sub" id="auditSub">Только чтение: отпечатки sshd, ключей, сертификатов, пользователей, процессов и логов.</div>
+        </div>
+        <div class="row">
+          <button class="btn primary" id="auditRun">Провести аудит</button>
+          <button class="btn" id="auditAccept">Принять отпечатки</button>
+          <button class="btn" id="auditClose">✕</button>
+        </div>
+      </div>
+      <div class="audit-toolbar">
+        <select id="auditServer" class="input" style="max-width:260px"></select>
+        <label><input type="checkbox" id="auditAcceptRun" /> принять отпечатки сразу после запуска</label>
+        <span class="muted" id="auditStatus"></span>
+      </div>
+      <div id="auditBody" class="audit-body">Выберите сервер и нажмите «Провести аудит».</div>
     </div>
   </div>
 
