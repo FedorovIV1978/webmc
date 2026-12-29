@@ -857,7 +857,7 @@ async def api_service_action(request):
             res = await win_service_action(server["agent_id"], service, action)
         else:
             res = await asyncio.get_event_loop().run_in_executor(None, linux_service_action, server, service, action)
-        db.audit(sid, server["name"], f"service:{action}", service)
+        db.audit(sid, server["name"], f"service:{action}", service, cert_identity(request))
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
