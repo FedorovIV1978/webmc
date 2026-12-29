@@ -29,6 +29,13 @@
         <button class="btn" id="btnMonitor" title="Мониторинг (активное окно)">Мониторинг</button>
         <button class="btn" id="btnLogs" title="Логи (активное окно)">Логи</button>
         <button class="btn" id="btnAudit" title="Аудит безопасности (только чтение)">Аудит</button>
+        <button class="btn" id="btnSessions" title="Живые сессии tmux">Сессии</button>
+        <select id="idleTimeout" class="btn" title="Автозакрытие вкладки при бездействии (процессы в tmux продолжают работать)">
+          <option value="300">тишина 5 мин</option>
+          <option value="600" selected>тишина 10 мин</option>
+          <option value="1800">тишина 30 мин</option>
+          <option value="3600">тишина 60 мин</option>
+        </select>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
       </div>
@@ -180,6 +187,37 @@
         <span class="muted" id="auditStatus"></span>
       </div>
       <div id="auditBody" class="audit-body">Выберите сервер и нажмите «Провести аудит».</div>
+    </div>
+  </div>
+
+  <!-- Idle lock overlay (terminal processes stay alive in tmux) -->
+  <div id="idleOverlay" class="overlay hidden">
+    <div class="modal idle-modal">
+      <div class="modal-head">
+        <div class="modal-title">Вкладка закрыта по таймауту</div>
+      </div>
+      <div class="idle-body">
+        <p id="idleReason">Бездействие превысило заданное время. Терминалы очищены, но процессы и наблюдение продолжают работать в tmux на серверах.</p>
+        <p class="muted">Откройте сессию снова с этого или другого устройства — раскладка и живые процессы восстановятся.</p>
+        <button class="btn primary" id="idleReconnect">Подключиться снова</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live tmux sessions -->
+  <div id="sessionsOverlay" class="overlay hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Живые сессии tmux</div>
+          <div class="modal-sub">Сессии привязаны к вашему сертификату и переживают закрытие вкладки.</div>
+        </div>
+        <div class="row">
+          <button class="btn" id="sessionsRefresh">Обновить</button>
+          <button class="btn" id="sessionsClose">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" id="sessionsBody">Загрузка...</div>
     </div>
   </div>
 

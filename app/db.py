@@ -75,7 +75,23 @@ def init_db():
         server_id INTEGER,
         server_name TEXT,
         action TEXT,
-        detail TEXT
+        detail TEXT,
+        cert_key TEXT DEFAULT ''
+    )""")
+    try:
+        cur.execute("ALTER TABLE audit ADD COLUMN cert_key TEXT DEFAULT ''")
+    except Exception:
+        pass
+    # --- per-certificate UI session state (layout + idle policy) ---
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS ui_sessions (
+        cert_key TEXT NOT NULL,
+        profile TEXT NOT NULL DEFAULT 'default',
+        layout_json TEXT NOT NULL DEFAULT '{}',
+        idle_timeout INTEGER NOT NULL DEFAULT 600,
+        updated_at INTEGER,
+        last_seen INTEGER,
+        PRIMARY KEY (cert_key, profile)
     )""")
     # --- security audit (stage 1: read-only collectors + fingerprints) ---
     cur.execute("""
@@ -274,12 +290,48 @@ def delete_server(server_id: int):
     conn.commit()
     conn.close()
 
-def audit(server_id, server_name, action, detail=""):
+def audit(server_id, server_name, action, detail="", cert_key=""):
     conn = get_conn()
-    conn.execute("INSERT INTO audit (ts,server_id,server_name,action,detail) VALUES (?,?,?,?,?)",
-                 (int(time.time()), server_id, server_name, action, detail))
+    conn.execute("INSERT INTO audit (ts,server_id,server_name,action,detail,cert_key) VALUES (?,?,?,?,?,?)",
+                 (int(time.time()), server_id, server_name, action, detail, cert_key or ""))
     conn.commit()
     conn.close()
+
+
+# --- UI session helpers ---
+
+def get_ui_session(cert_key, profile="default"):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM ui_sessions WHERE cert_key=? AND profile=?", (cert_key, profile))
+    row = cur.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_ui_session(cert_key, profile, layout_json, idle_timeout=600, touch=True):
+    conn = get_conn()
+    now = int(time.time())
+    conn.execute("""INSERT INTO ui_sessions (cert_key, profile, layout_json, idle_timeout, updated_at, last_seen)
+                    VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(cert_key, profile) DO UPDATE SET
+                      layout_json=excluded.layout_json, idle_timeout=excluded.idle_timeout,
+                      updated_at=excluded.updated_at,
+                      last_seen=CASE WHEN excluded.last_seen > ui_sessions.last_seen
+                                     THEN excluded.last_seen ELSE ui_sessions.last_seen END""",
+                 (cert_key, profile, layout_json, int(idle_timeout), now, now if touch else 0))
+    conn.commit()
+    conn.close()
+
+
+def list_ui_sessions():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT cert_key, profile, idle_timeout, updated_at, last_seen, length(layout_json) AS layout_size "
+                "FROM ui_sessions ORDER BY last_seen DESC LIMIT 50")
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
 
 
 # --- security audit helpers ---

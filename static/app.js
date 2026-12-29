@@ -13,6 +13,13 @@
     paletteSel: 0,
     paletteGroups: [],
     paletteGroupFilter: '',
+    // certificate-bound persistent session
+    profile: (new URLSearchParams(location.search).get('profile') || 'default').toLowerCase(),
+    certKey: 'local',
+    idleTimeout: 600,
+    lastActivity: Date.now(),
+    idleLocked: false,
+    sessionSaveTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -131,12 +138,13 @@
     showScreen(state.screens.length - 1);
   }
 
-  function createPane(screenId, serverId, doRender=true) {
+  function createPane(screenId, serverId, doRender=true, preferredId=null, slot=null) {
     const screen = state.screens.find(s => s.id === screenId);
     if (!screen) return;
-    const paneId = uid();
+    const paneId = preferredId || uid();
+    const stableSlot = slot || `s${state.screens.indexOf(screen)}p${screen.panes.length}`;
     const pane = {
-      id: paneId, screenId, serverId: serverId || (state.servers[0]?.id || null),
+      id: paneId, screenId, slot: stableSlot, serverId: serverId || (state.servers[0]?.id || null),
       term: null, fit: null, ws: null, connected: false,
       bufferLine: '', lastCwd: '~',
       fm: { open:false, path:'', parent:null, entries:[], selected:{}, cursor:0, loading:false, err:'' },
@@ -390,7 +398,8 @@
     pane.term?.writeln(`\r\n[mc-web] Подключение к ${server?.name || pane.serverId}...`);
 
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws/term?server_id=${encodeURIComponent(pane.serverId)}`);
+    const ws = new WebSocket(`${proto}://${location.host}/ws/term?server_id=${encodeURIComponent(pane.serverId)}`
+      + `&slot=${encodeURIComponent(pane.slot || 'main')}&idle_timeout=${encodeURIComponent(state.idleTimeout)}`);
     pane.ws = ws;
 
     ws.onopen = () => {
@@ -406,8 +415,12 @@
       } else if (msg.type === 'ready') {
         pane.connected = true;
         setDot(paneId, true);
-        pane.term.writeln(`\r\n[mc-web] Подключено: ${msg.server?.name} (${msg.server?.host})\r\n`);
+        pane.term.writeln(`\r\n[mc-web] Подключено: ${msg.server?.name} (${msg.server?.host})`
+          + `${msg.tmux ? ` · tmux:${msg.tmux}` : ''}\r\n`);
+        if (msg.notice) pane.term.writeln(`\r\n[mc-web] Внимание: ${msg.notice}\r\n`);
         updateActiveContext();
+      } else if (msg.type === 'idle') {
+        lockIdle('server', msg.timeout);
       } else if (msg.type === 'error') {
         pane.connected = false;
         setDot(paneId, false);
@@ -1301,6 +1314,228 @@
     loadAuditHistory();
   }
 
+  // ---------- Certificate-bound session, idle lock, tmux sessions ----------
+  let lastActiveSignal = 0;
+  let lastLayoutJson = '';
+
+  function noteActivity() {
+    state.lastActivity = Date.now();
+    const now = state.lastActivity;
+    if (now - lastActiveSignal > 5000) {
+      lastActiveSignal = now;
+      Object.values(state.panes).forEach(p => {
+        if (p.connected && p.ws && p.ws.readyState === WebSocket.OPEN) {
+          try { p.ws.send(JSON.stringify({type:'active'})); } catch(e) {}
+        }
+      });
+    }
+  }
+
+  function layoutSnapshot() {
+    return {
+      screens: state.screens.map((sc, si) => ({
+        id: sc.id,
+        panes: sc.panes.map((pid, pi) => {
+          const p = state.panes[pid] || {};
+          return {
+            id: pid,
+            slot: p.slot || `s${si}p${pi}`,
+            serverId: p.serverId || null,
+            fmOpen: !!(p.fm && p.fm.open),
+            fmPath: (p.fm && p.fm.path) || '',
+          };
+        }),
+      })),
+      screenIndex: state.screenIndex,
+      activePaneId: state.activePaneId,
+      sourcePaneId: state.sourcePaneId,
+      destPaneId: state.destPaneId,
+    };
+  }
+
+  function scheduleSessionSave() {
+    if (state.sessionSaveTimer) clearTimeout(state.sessionSaveTimer);
+    state.sessionSaveTimer = setTimeout(async () => {
+      state.sessionSaveTimer = null;
+      try {
+        await api('/api/session', {
+          method: 'PUT',
+          body: JSON.stringify({
+            profile: state.profile,
+            idle_timeout: state.idleTimeout,
+            layout: layoutSnapshot(),
+          }),
+        });
+      } catch(e) { /* non-fatal */ }
+    }, 1200);
+  }
+
+  function restoreLayout(layout) {
+    if (!layout || !Array.isArray(layout.screens) || !layout.screens.length) return false;
+    try {
+      state.screens = [];
+      state.panes = {};
+      state.activePaneId = null;
+      state.sourcePaneId = null;
+      state.destPaneId = null;
+      const validIds = new Set(state.servers.map(s => String(s.id)));
+      layout.screens.forEach((sc, si) => {
+        const screen = { id: String(sc.id || ('sc' + si)), panes: [] };
+        state.screens.push(screen);
+        (sc.panes || []).forEach((p, pi) => {
+          const pid = String(p.id || uid());
+          if (state.panes[pid]) return;
+          const slot = String(p.slot || `s${si}p${pi}`);
+          const serverId = validIds.has(String(p.serverId)) ? Number(p.serverId) : (state.servers[0]?.id || null);
+          state.panes[pid] = {
+            id: pid, screenId: screen.id, slot, serverId,
+            term: null, fit: null, ws: null, connected: false,
+            bufferLine: '', lastCwd: '~',
+            fm: { open:false, path:p.fmPath || '', parent:null, entries:[], selected:{}, cursor:0, loading:false, err:'' },
+          };
+          screen.panes.push(pid);
+        });
+      });
+      if (!state.screens.some(sc => sc.panes.length)) return false;
+      const idx = Number(layout.screenIndex);
+      state.screenIndex = (idx >= 0 && idx < state.screens.length) ? idx : 0;
+      const act = layout.activePaneId && state.panes[String(layout.activePaneId)] ? String(layout.activePaneId) : state.screens[state.screenIndex].panes[0];
+      state.activePaneId = act;
+      state.sourcePaneId = layout.sourcePaneId && state.panes[String(layout.sourcePaneId)] ? String(layout.sourcePaneId) : null;
+      state.destPaneId = layout.destPaneId && state.panes[String(layout.destPaneId)] ? String(layout.destPaneId) : null;
+      renderScreens();
+      showScreen(state.screenIndex);
+      setActivePane(act);
+      // restore FM views
+      Object.values(state.panes).forEach(p => {
+        if (p.fm.open && p.serverId) {
+          const wrap = document.getElementById(`term-${p.id}`);
+          const fmWrap = document.getElementById(`fm-${p.id}`);
+          const badge = document.getElementById(`badge-fm-${p.id}`);
+          const btn = document.querySelector(`#pane-${p.id} .btn-fm`);
+          if (wrap) wrap.classList.add('hidden');
+          if (fmWrap) fmWrap.classList.remove('hidden');
+          if (badge) badge.classList.remove('hidden');
+          if (btn) btn.classList.add('primary');
+          loadFM(p.id, p.fm.path);
+        }
+      });
+      return true;
+    } catch(e) {
+      console.error('restoreLayout failed', e);
+      return false;
+    }
+  }
+
+  async function loadSession() {
+    try {
+      const s = await api(`/api/session?profile=${encodeURIComponent(state.profile)}`);
+      state.certKey = s.cert_key || 'local';
+      state.idleTimeout = Number(s.idle_timeout) || 600;
+      const sel = $("idleTimeout");
+      if (sel && !Array.from(sel.options).some(o => Number(o.value) === state.idleTimeout)) {
+        const opt = document.createElement('option');
+        opt.value = String(state.idleTimeout);
+        opt.textContent = `тишина ${Math.round(state.idleTimeout/60)} мин`;
+        sel.appendChild(opt);
+      }
+      if (sel) sel.value = String(state.idleTimeout);
+      if (restoreLayout(s.layout)) return;
+    } catch(e) { /* fall back to default layout */ }
+    makeScreen(2);
+    const screen = state.screens[0];
+    if (screen && screen.panes[1] && state.servers[1]) {
+      state.panes[screen.panes[1]].serverId = state.servers[1].id;
+      renderScreens();
+    }
+    scheduleSessionSave();
+  }
+
+  function lockIdle(reason, timeout) {
+    if (state.idleLocked) return;
+    state.idleLocked = true;
+    Object.values(state.panes).forEach(p => {
+      try { p.ws?.close(); } catch(e) {}
+      p.connected = false;
+      try { p.term?.reset(); } catch(e) {}
+      try { p.term?.clear(); } catch(e) {}
+    });
+    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
+      const el = $(id); if (el) el.classList.add('hidden');
+    });
+    if (document.activeElement?.blur) document.activeElement.blur();
+    const mins = Math.round((timeout || state.idleTimeout) / 60);
+    $("idleReason").textContent = reason === 'server'
+      ? `Сервер закрыл вкладку после ${mins} мин бездействия. Процессы и наблюдение продолжают работать в tmux.`
+      : `Бездействие превысило ${mins} мин. Терминалы очищены, но процессы и наблюдение продолжают работать в tmux на серверах.`;
+    $("idleOverlay").classList.remove('hidden');
+  }
+
+  function unlockIdle() {
+    state.idleLocked = false;
+    noteActivity();
+    $("idleOverlay").classList.add('hidden');
+    renderScreens();
+    Object.keys(state.panes).forEach(pid => connectPane(pid));
+    focusActiveTerm();
+  }
+
+  function idleTick() {
+    if (state.idleLocked) return;
+    const snap = JSON.stringify(layoutSnapshot());
+    if (lastLayoutJson && snap !== lastLayoutJson) scheduleSessionSave();
+    lastLayoutJson = snap;
+    if (Date.now() - state.lastActivity > state.idleTimeout * 1000) {
+      lockIdle('client');
+    }
+  }
+
+  async function openSessions() {
+    $("sessionsOverlay").classList.remove('hidden');
+    await renderSessionsList();
+  }
+  function closeSessions() { $("sessionsOverlay").classList.add('hidden'); focusActiveTerm(); }
+
+  async function renderSessionsList() {
+    const box = $("sessionsBody");
+    box.innerHTML = '<div class="muted">Загрузка...</div>';
+    const servers = state.servers.filter(s => s.type !== 'agent');
+    const results = await Promise.all(servers.map(async s => {
+      try {
+        const d = await api(`/api/tmux?server_id=${encodeURIComponent(s.id)}`);
+        return (d.sessions || []).map(x => ({...x, serverName: s.name}));
+      } catch(e) { return []; }
+    }));
+    const all = results.flat().sort((a,b) => (b.last_attached||0) - (a.last_attached||0));
+    if (!all.length) { box.innerHTML = '<div class="muted">Живых сессий пока нет — они появятся при первом подключении к серверу.</div>'; return; }
+    const fmt = ts => ts ? new Date(ts*1000).toLocaleString() : '—';
+    box.innerHTML = `<table class="table"><thead><tr><th>Сервер</th><th>Слот</th><th>Создана</th><th>Последний вход</th><th></th></tr></thead><tbody>` +
+      all.map(x => `<tr>
+        <td>${esc(x.serverName)}</td><td class="mono">${esc(x.slot)}</td>
+        <td class="muted">${esc(fmt(x.created))}</td><td class="muted">${esc(fmt(x.last_attached))}</td>
+        <td><button class="btn btn-xs" data-tmux-open="${x.server_id}|${esc(x.slot)}">Открыть</button>
+            <button class="btn btn-xs" data-tmux-kill="${x.server_id}|${esc(x.name)}">Убить</button></td>
+      </tr>`).join('') + '</tbody></table>';
+    box.querySelectorAll('[data-tmux-kill]').forEach(b => b.addEventListener('click', async () => {
+      const [sid, name] = b.dataset.tmuxKill.split('|');
+      if (!confirm('Убить tmux-сессию ' + name + '? Процессы внутри будут завершены.')) return;
+      try { await api('/api/tmux/kill', {method:'POST', body: JSON.stringify({server_id: Number(sid), name})}); }
+      catch(e) { alert('Ошибка: ' + e.message); }
+      renderSessionsList();
+    }));
+    box.querySelectorAll('[data-tmux-open]').forEach(b => b.addEventListener('click', () => {
+      const [sid, slot] = b.dataset.tmuxOpen.split('|');
+      const pid = state.activePaneId;
+      if (!pid || !state.panes[pid]) return;
+      state.panes[pid].serverId = Number(sid);
+      state.panes[pid].slot = slot;
+      closeSessions();
+      renderScreens();
+      scheduleSessionSave();
+      connectPane(pid);
+    }));
+  }
+
   function focusActiveTerm() {
     const pane = state.panes[state.activePaneId];
     if (pane?.term) try { pane.term.focus(); } catch(e) {}
@@ -1344,12 +1579,24 @@
     $("auditAccept").addEventListener('click', acceptAuditBaseline);
     $("auditServer").addEventListener('change', () => { auditReport = null; $("auditBody").innerHTML = 'Выберите сервер и нажмите «Провести аудит».'; loadAuditHistory(); });
 
+    $("btnSessions").addEventListener('click', openSessions);
+    $("sessionsClose").addEventListener('click', closeSessions);
+    $("sessionsRefresh").addEventListener('click', renderSessionsList);
+    $("idleReconnect").addEventListener('click', unlockIdle);
+    $("idleTimeout").addEventListener('change', (e) => {
+      state.idleTimeout = Number(e.target.value) || 600;
+      noteActivity();
+      scheduleSessionSave();
+    });
+    ['keydown','mousedown','wheel','touchstart'].forEach(ev =>
+      document.addEventListener(ev, noteActivity, {passive:true, capture:true}));
+
     $("copyClose").addEventListener('click', closeCopy);
     $("copyRun").addEventListener('click', runCopy);
     $("copySwap").addEventListener('click', swapCopy);
 
     // close overlays on background click
-    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
       $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.add('hidden'); });
     });
 
@@ -1407,6 +1654,7 @@
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }
         else if (!$("serversOverlay").classList.contains('hidden')) { closeServers(); e.preventDefault(); }
         else if (!$("auditOverlay").classList.contains('hidden')) { closeAudit(); e.preventDefault(); }
+        else if (!$("sessionsOverlay").classList.contains('hidden')) { closeSessions(); e.preventDefault(); }
       }
     }, true);
   }
@@ -1415,14 +1663,8 @@
     try {
       bindUI();
       await loadServers();
-      // create initial screen with 2 panes
-      makeScreen(2);
-      // if we have more than 1 server, assign second pane to second server
-      const screen = state.screens[0];
-      if (screen && screen.panes[1] && state.servers[1]) {
-        state.panes[screen.panes[1]].serverId = state.servers[1].id;
-        renderScreens();
-      }
+      await loadSession();
+      setInterval(idleTick, 3000);
     } catch (e) {
       console.error('mc-web init failed', e);
       const ctx = $("activeContext");

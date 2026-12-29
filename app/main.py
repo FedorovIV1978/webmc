@@ -1,5 +1,6 @@
 import os
 import json
+import hashlib
 import asyncio
 import threading
 import time
@@ -19,6 +20,32 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 HOST = os.environ.get("MCWEB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MCWEB_PORT", "8088"))
+
+# --- certificate-bound session identity ---
+# nginx sets X-Client-I-DN / X-Client-Serial / X-Client-DN on both HTTP and WS.
+# Serial + issuer is stable for a cert and changes on reissue (unlike CN alone).
+
+def cert_identity(request):
+    issuer = request.headers.get("X-Client-I-DN", "")
+    serial = request.headers.get("X-Client-Serial", "")
+    dn = request.headers.get("X-Client-DN", "")
+    if serial:
+        raw = (issuer or dn) + "|" + serial
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return "local"
+
+
+def clean_profile(value):
+    p = (value or "default").strip().lower()
+    if not p or len(p) > 32 or not all(c.isalnum() or c in "-_" for c in p):
+        return "default"
+    return p
+
+
+def tmux_session_name(cert_key, slot):
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(slot or "main"))[:32]
+    return "webmc_" + (cert_key or "local")[:12] + "_" + safe
+
 
 # --- SSH connection helpers ---
 
@@ -70,7 +97,7 @@ def is_agent(server):
 
 # ---------- agent terminal bridge ----------
 
-async def ws_term_agent(request, ws, server):
+async def ws_term_agent(request, ws, server, cert_key=""):
     agent_id = server.get("agent_id")
     if not agent_id or not agents.hub.is_online(agent_id):
         await ws.send_json({"type": "error", "message": "агент не подключён"})
@@ -95,7 +122,7 @@ async def ws_term_agent(request, ws, server):
                     cmd = (payload.get("cmd") or "").strip()
                     if cmd:
                         db.record_command(cmd, server_name=server.get("name", ""), os_type="windows")
-                        db.audit(server["id"], server["name"], "cmd", cmd[:2000])
+                        db.audit(server["id"], server["name"], "cmd", cmd[:2000], cert_key)
                 elif typ == "ping":
                     await ws.send_json({"type": "pong"})
             elif msg.type == WSMsgType.ERROR:
@@ -120,6 +147,7 @@ async def ws_term(request):
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
 
+    cert_key = cert_identity(request)
     server_id = request.query.get("server_id")
     if not server_id:
         await ws.send_json({"type": "error", "message": "server_id required"})
@@ -131,8 +159,14 @@ async def ws_term(request):
         await ws.close()
         return ws
 
+    try:
+        idle_timeout = min(max(int(request.query.get("idle_timeout") or 600), 60), 86400)
+    except Exception:
+        idle_timeout = 600
+    slot = (request.query.get("slot") or "").strip()
+
     if is_agent(server):
-        await ws_term_agent(request, ws, server)
+        await ws_term_agent(request, ws, server, cert_key)
         try:
             if not ws.closed:
                 await ws.close()
@@ -143,7 +177,10 @@ async def ws_term(request):
     loop = asyncio.get_event_loop()
     client = None
     chan = None
+    tmux_name = None
     stop = threading.Event()
+    last_activity = time.time()
+    idle_closed = False
 
     def reader():
         try:
@@ -175,13 +212,63 @@ async def ws_term(request):
             except Exception:
                 pass
 
+    async def watchdog():
+        nonlocal idle_closed
+        while not idle_closed and not ws.closed:
+            await asyncio.sleep(5)
+            if idle_closed or ws.closed:
+                break
+            if time.time() - last_activity > idle_timeout:
+                idle_closed = True
+                db.audit(server["id"], server["name"], "session:idle",
+                         f"закрыта вкладка по бездействию ({idle_timeout}с), tmux-сессия сохранена", cert_key)
+                try:
+                    await ws.send_json({"type": "idle", "timeout": idle_timeout})
+                except Exception:
+                    pass
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                break
+
+    wd_task = None
     try:
         client = await loop.run_in_executor(None, make_ssh_client, server)
-        chan = client.invoke_shell(term='xterm-256color', width=120, height=32)
+
+        def open_channel():
+            if slot:
+                name = tmux_session_name(cert_key, slot)
+                _, out, _ = client.exec_command("command -v tmux >/dev/null 2>&1")
+                if out.channel.recv_exit_status() != 0:
+                    return client.invoke_shell(term='xterm-256color', width=120, height=32), None, True
+                _, out2, _ = client.exec_command(
+                    "tmux new-session -d -s " + shlex.quote(name) + " -x 120 -y 32")
+                out2.channel.recv_exit_status()
+                in3, out3, _ = client.exec_command(
+                    "TERM=xterm-256color tmux attach-session -t " + shlex.quote(name),
+                    get_pty=True)
+                ch = out3.channel
+                # keep stdin alive: GC of ChannelStdinFile sends EOF and kills input
+                ch._mcweb_stdin = in3
+                try:
+                    ch.resize_pty(width=120, height=32)
+                except Exception:
+                    pass
+                return ch, name, False
+            return client.invoke_shell(term='xterm-256color', width=120, height=32), None, False
+
+        chan, tmux_name, no_tmux = await loop.run_in_executor(None, open_channel)
         chan.settimeout(0.0)
         t = threading.Thread(target=reader, daemon=True)
         t.start()
-        await ws.send_json({"type": "ready", "server": {"id": server["id"], "name": server["name"], "host": server["host"]}})
+        wd_task = asyncio.create_task(watchdog())
+        await ws.send_json({
+            "type": "ready",
+            "server": {"id": server["id"], "name": server["name"], "host": server["host"]},
+            "tmux": tmux_name or "",
+            "notice": "tmux не установлен — сессия не переживёт закрытие вкладки" if no_tmux else "",
+        })
 
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
@@ -190,14 +277,11 @@ async def ws_term(request):
                 except Exception:
                     payload = {"type": "in", "data": msg.data}
                 typ = payload.get("type")
+                if typ in ("in", "resize", "exec_record", "active"):
+                    last_activity = time.time()
                 if typ == "in":
                     data = payload.get("data", "")
                     if data:
-                        # record commands on enter
-                        # simple heuristic: record when line ends with \r or \n
-                        if "\r" in data or "\n" in data:
-                            # try to extract last line from buffer is hard; record explicit sends
-                            pass
                         await loop.run_in_executor(None, chan.send, data)
                 elif typ == "resize":
                     cols = int(payload.get("cols", 120))
@@ -207,11 +291,10 @@ async def ws_term(request):
                     except Exception:
                         pass
                 elif typ == "exec_record":
-                    # frontend tells us a command was executed
                     cmd = (payload.get("cmd") or "").strip()
                     if cmd:
                         db.record_command(cmd, server_name=server.get("name",""), os_type=server.get("os_type","linux"))
-                        db.audit(server["id"], server["name"], "cmd", cmd[:2000])
+                        db.audit(server["id"], server["name"], "cmd", cmd[:2000], cert_key)
                 elif typ == "ping":
                     await ws.send_json({"type": "pong"})
             elif msg.type == WSMsgType.ERROR:
@@ -222,6 +305,9 @@ async def ws_term(request):
         except Exception:
             pass
     finally:
+        idle_closed = True
+        if wd_task:
+            wd_task.cancel()
         stop.set()
         try:
             if chan:
@@ -539,13 +625,14 @@ async def api_copy(request):
     dst = db.get_server(dst_id)
     if not src or not dst:
         return web.json_response({"error": "server not found"}, status=404)
+    cert_key = cert_identity(request)
     try:
         if src_paths:
             res = await async_copy_many(src, dst, src_paths, dst_path)
-            db.audit(src_id, src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}")
+            db.audit(src_id, src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
         else:
             res = await async_copy(src, dst, src_path, dst_path)
-            db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}")
+            db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
         return web.json_response(res)
     except Exception as e:
         traceback.print_exc()
@@ -848,7 +935,7 @@ async def api_audit_run(request):
                          audit.canon(sections[name]), rid)
     db.save_findings(rid, sid, findings)
     db.audit(sid, server["name"], "audit:run",
-             f"{len(findings)} findings, {len(to_save)} baselines, {elapsed_ms}ms")
+             f"{len(findings)} findings, {len(to_save)} baselines, {elapsed_ms}ms", cert_identity(request))
     return web.json_response({
         "ok": True, "run_id": rid, "server_id": sid, "server_name": server["name"],
         "elapsed_ms": elapsed_ms, "collect_error": err,
@@ -873,7 +960,7 @@ async def api_audit_accept(request):
         return web.json_response({"ok": False, "error": "в запуске нет снимка секций"}, status=400)
     for name, text in sections.items():
         db.save_baseline(sid, name, audit.fingerprint(text), audit.canon(text), run["id"])
-    db.audit(sid, server["name"], "audit:accept", f"приняты отпечатки из запуска #{run['id']}")
+    db.audit(sid, server["name"], "audit:accept", f"приняты отпечатки из запуска #{run['id']}", cert_identity(request))
     return web.json_response({"ok": True, "accepted": sorted(sections.keys()), "run_id": run["id"]})
 
 
@@ -893,6 +980,110 @@ async def api_audit_runs(request):
     for r in runs:
         r.pop("sections_json", None)
     return web.json_response({"runs": runs, "baselines": db.get_baselines(int(sid)) if sid else []})
+
+
+# --- certificate-bound UI session + live tmux sessions ---
+
+async def api_session_get(request):
+    cert_key = cert_identity(request)
+    profile = clean_profile(request.query.get("profile"))
+    row = db.get_ui_session(cert_key, profile)
+    if not row:
+        return web.json_response({"cert_key": cert_key, "profile": profile,
+                                  "layout": None, "idle_timeout": 600, "updated_at": None})
+    try:
+        layout = json.loads(row["layout_json"] or "{}")
+    except Exception:
+        layout = {}
+    return web.json_response({"cert_key": cert_key, "profile": profile,
+                              "layout": layout, "idle_timeout": row["idle_timeout"],
+                              "updated_at": row["updated_at"]})
+
+
+async def api_session_put(request):
+    cert_key = cert_identity(request)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    profile = clean_profile(data.get("profile"))
+    layout = data.get("layout")
+    if layout is None:
+        row = db.get_ui_session(cert_key, profile)
+        layout = {}
+    if not isinstance(layout, dict):
+        return web.json_response({"error": "layout must be an object"}, status=400)
+    raw = json.dumps(layout, ensure_ascii=False)
+    if len(raw) > 131072:
+        return web.json_response({"error": "layout too large"}, status=413)
+    try:
+        idle_timeout = min(max(int(data.get("idle_timeout") or 600), 60), 86400)
+    except Exception:
+        idle_timeout = 600
+    db.save_ui_session(cert_key, profile, raw, idle_timeout)
+    return web.json_response({"ok": True, "cert_key": cert_key, "profile": profile,
+                              "idle_timeout": idle_timeout})
+
+
+async def api_sessions_list(request):
+    return web.json_response({"sessions": db.list_ui_sessions()})
+
+
+async def api_tmux_list(request):
+    cert_key = cert_identity(request)
+    sid = int(request.query.get("server_id") or 0)
+    server = db.get_server(sid)
+    if not server or is_agent(server):
+        return web.json_response({"sessions": []})
+    prefix = "webmc_" + cert_key[:12] + "_"
+    loop = asyncio.get_event_loop()
+    def _list():
+        client = make_ssh_client(server)
+        try:
+            _, out, _ = client.exec_command(
+                "command -v tmux >/dev/null 2>&1 && tmux ls -F '#{session_name}|#{session_created}|#{session_last_attached}' 2>/dev/null || true")
+            lines = out.read().decode("utf-8", errors="replace").splitlines()
+            res = []
+            for line in lines:
+                name, created, last = (line.split("|") + ["", ""])[:3]
+                if name.startswith(prefix):
+                    res.append({"name": name, "slot": name[len(prefix):],
+                                "server_id": sid, "created": int(created or 0),
+                                "last_attached": int(last or 0)})
+            return res
+        finally:
+            client.close()
+    try:
+        return web.json_response({"sessions": await loop.run_in_executor(None, _list)})
+    except Exception as e:
+        return web.json_response({"error": str(e), "sessions": []}, status=500)
+
+
+async def api_tmux_kill(request):
+    cert_key = cert_identity(request)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    name = (data.get("name") or "").strip()
+    server = db.get_server(sid)
+    prefix = "webmc_" + cert_key[:12] + "_"
+    if not server or is_agent(server) or not name.startswith(prefix):
+        return web.json_response({"error": "not found"}, status=404)
+    loop = asyncio.get_event_loop()
+    def _kill():
+        client = make_ssh_client(server)
+        try:
+            client.exec_command("tmux kill-session -t " + shlex.quote(name))
+        finally:
+            client.close()
+    try:
+        await loop.run_in_executor(None, _kill)
+        db.audit(sid, server["name"], "tmux:kill", name, cert_key)
+        return web.json_response({"ok": True})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
 
 
 async def index(request):
@@ -958,6 +1149,11 @@ def make_app():
     app.router.add_post("/api/audit/accept", api_audit_accept)
     app.router.add_get("/api/audit/runs", api_audit_runs)
     app.router.add_get("/api/audit/report/{id}", api_audit_report)
+    app.router.add_get("/api/session", api_session_get)
+    app.router.add_put("/api/session", api_session_put)
+    app.router.add_get("/api/sessions", api_sessions_list)
+    app.router.add_get("/api/tmux", api_tmux_list)
+    app.router.add_post("/api/tmux/kill", api_tmux_kill)
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
     return app
 
