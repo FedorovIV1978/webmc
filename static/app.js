@@ -1238,11 +1238,57 @@
         run_id: r.id, server_id: r.server_id, server_name: r.server_name,
         findings: r.findings || [], sections: r.summary?.sections || {},
         counts: r.summary?.counts || {}, elapsed_ms: r.elapsed_ms,
+        feeds: r.summary?.feeds || {},
       };
       auditFilter = '';
       $("auditStatus").textContent = `Запуск #${r.id} · ${r.server_name}`;
       renderAudit();
     } catch(e) { alert('Ошибка: ' + e.message); }
+  }
+
+  async function toggleAuditFeeds() {
+    const box = $("auditFeedsBox");
+    box.classList.toggle('hidden');
+    if (!box.classList.contains('hidden')) await renderAuditFeeds();
+  }
+
+  async function renderAuditFeeds() {
+    const box = $("auditFeedsBox");
+    box.innerHTML = '<div class="muted">Загрузка состояния фидов...</div>';
+    try {
+      const d = await api('/api/audit/feeds');
+      const names = {
+        nvd: 'NVD API 2.0 (CVE/CVSS)', debian: 'Debian security tracker',
+        ubuntu: 'Ubuntu USN database', osv: 'OSV API', ghsa: 'GitHub Advisories',
+        epss: 'FIRST EPSS', kev: 'CISA KEV',
+      };
+      const fmtAge = s => s === null || s === undefined ? '—' :
+        s < 3600 ? `${Math.max(1, Math.round(s/60))} мин` : s < 86400 ? `${Math.round(s/3600)} ч` : `${Math.round(s/86400)} дн`;
+      box.innerHTML = `<div class="muted" style="margin-bottom:6px">Источники — официальные фиды (не поиск). Отслеживаемых пакетов: ${d.watched_packages||0}. KEV всегда вверху списка находок.</div>
+        <table><thead><tr><th>Фид</th><th>Обновлён</th><th>Размер</th><th>Статус</th></tr></thead><tbody>` +
+        (d.feeds || []).map(f => `<tr>
+          <td>${esc(names[f.name] || f.name)}</td>
+          <td class="muted">${esc(fmtAge(f.age_sec))}</td>
+          <td class="muted">${f.size ? (f.size > 1000000 ? (f.size/1000000).toFixed(1)+' МБ' : Math.round(f.size/1000)+' КБ') : (f.status==='ok' ? 'кеш' : '—')}</td>
+          <td class="${f.status==='ok'?'audit-feed-ok':'audit-feed-err'}" title="${esc(f.error||'')}">${esc(f.status)}${f.error ? ': '+esc(f.error.slice(0,100)) : ''}</td>
+        </tr>`).join('') + '</tbody></table>';
+    } catch(e) {
+      box.innerHTML = `<div class="muted err">Ошибка: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function refreshAuditFeeds() {
+    $("auditStatus").textContent = 'Обновление фидов уязвимостей (Debian/Ubuntu/NVD/EPSS/KEV/GHSA)...';
+    $("auditFeedsBox").classList.remove('hidden');
+    $("auditFeedsBox").innerHTML = '<div class="muted">Загрузка и индексация фидов может занять 1–3 минуты...</div>';
+    try {
+      const d = await api('/api/audit/feeds/refresh', {method:'POST', body: JSON.stringify({force:true})});
+      $("auditStatus").textContent = 'Фиды обновлены';
+      await renderAuditFeeds();
+    } catch(e) {
+      $("auditStatus").textContent = 'Ошибка обновления фидов';
+      await renderAuditFeeds();
+    }
   }
 
   function renderAudit() {
@@ -1261,6 +1307,7 @@
         <span class="sev medium">medium ${c.medium||0}</span>
         <span class="sev low">low ${c.low||0}</span>
         <span class="muted">изменённых отпечатков: ${changed} · новых: ${news}</span>
+        ${rep.feeds?.distro ? `<span class="muted">фиды: ${esc(rep.feeds.distro)} · пакетов ${rep.feeds.packages||0} · deps ${rep.feeds.deps||0} · CVE ${rep.feeds.vulns||0}${rep.feeds.kev ? ` · <b>KEV ${rep.feeds.kev}</b>` : ''}</span>` : ''}
         ${rep.collect_error ? `<span class="sev medium" title="${esc(rep.collect_error)}">предупреждение сбора</span>` : ''}
       </div>
       <div class="audit-cols">
@@ -1275,6 +1322,10 @@
                 <div class="af-head"><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span>
                   <b>${esc(f.title)}</b>
                   <span class="muted">${esc(f.category)}</span>
+                  ${f.kev ? '<span class="af-tag kev">CISA KEV</span>' : ''}
+                  ${f.cvss !== null && f.cvss !== undefined ? `<span class="af-tag">CVSS ${Number(f.cvss).toFixed(1)}</span>` : ''}
+                  ${f.epss !== null && f.epss !== undefined ? `<span class="af-tag epss">EPSS ${(Number(f.epss)*100).toFixed(1)}%</span>` : ''}
+                  ${f.source ? `<span class="muted">${esc(f.source)}</span>` : ''}
                   ${f.auto_fix_allowed ? '<span class="sev low">в белом списке</span>' : ''}
                 </div>
                 ${f.detail ? `<div class="af-detail">${esc(f.detail)}</div>` : ''}
@@ -1576,6 +1627,8 @@
     $("btnAudit").addEventListener('click', openAudit);
     $("auditClose").addEventListener('click', closeAudit);
     $("auditRun").addEventListener('click', runAudit);
+    $("auditFeeds").addEventListener('click', toggleAuditFeeds);
+    $("auditFeedsRefresh").addEventListener('click', refreshAuditFeeds);
     $("auditAccept").addEventListener('click', acceptAuditBaseline);
     $("auditServer").addEventListener('change', () => { auditReport = null; $("auditBody").innerHTML = 'Выберите сервер и нажмите «Провести аудит».'; loadAuditHistory(); });
 

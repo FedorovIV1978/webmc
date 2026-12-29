@@ -177,6 +177,7 @@
         </div>
         <div class="row">
           <button class="btn primary" id="auditRun">Провести аудит</button>
+          <button class="btn" id="auditFeeds">Фиды</button>
           <button class="btn" id="auditAccept">Принять отпечатки</button>
           <button class="btn" id="auditClose">✕</button>
         </div>
@@ -185,7 +186,9 @@
         <select id="auditServer" class="input" style="max-width:260px"></select>
         <label><input type="checkbox" id="auditAcceptRun" /> принять отпечатки сразу после запуска</label>
         <span class="muted" id="auditStatus"></span>
+        <button class="btn btn-xs" id="auditFeedsRefresh" title="Принудительно обновить фиды уязвимостей">обновить фиды</button>
       </div>
+      <div id="auditFeedsBox" class="audit-feeds hidden"></div>
       <div id="auditBody" class="audit-body">Выберите сервер и нажмите «Провести аудит».</div>
     </div>
   </div>

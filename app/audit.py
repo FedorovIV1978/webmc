@@ -12,7 +12,7 @@ LINUX_COLLECT = r"""
 echo '===SEC:HOST==='
 hostname 2>/dev/null
 uname -a 2>/dev/null
-cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|VERSION_ID|ID)='
+cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|VERSION_ID|ID|VERSION_CODENAME)='
 echo '===ENDSEC==='
 
 echo '===SEC:SSHD_EFFECTIVE==='
@@ -103,6 +103,20 @@ echo '===ENDSEC==='
 echo '===SEC:PACKAGES==='
 dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null | sort | head -2000
 echo '===ENDSEC==='
+
+echo '===SEC:DEPS==='
+for d in /opt /srv /var/www /root /usr/local /home; do
+  [ -d "$d" ] || continue
+  find "$d" -maxdepth 5 -type f \( -name 'requirements*.txt' -o -name 'Pipfile.lock' \
+    -o -name 'package-lock.json' -o -name 'yarn.lock' -o -name 'go.mod' \
+    -o -name 'Cargo.lock' -o -name 'composer.lock' -o -name 'pyproject.toml' \) 2>/dev/null
+done | sort -u | head -80 | while read -r f; do
+  [ -f "$f" ] || continue
+  [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -le 262144 ] || continue
+  echo "--DEP: $f"
+  head -200 "$f" 2>/dev/null
+done
+echo '===ENDSEC==='
 """
 
 WIN_COLLECT = r"""
@@ -160,6 +174,116 @@ def parse_sections(out):
         elif current is not None:
             buf.append(line)
     return sections
+
+
+def parse_deps(text):
+    """Parse non-distro lockfiles/manifests from the DEPS section into (ecosystem, name, version, path)."""
+    import json as _json
+    out = []
+    seen = set()
+    cur = ""
+    buf = []
+    files = []
+
+    def flush():
+        nonlocal buf
+        if cur and buf:
+            files.append((cur, "\n".join(buf)))
+        buf = []
+
+    for line in (text or "").splitlines():
+        if line.startswith("--DEP: "):
+            flush()
+            cur = line[7:].strip()
+        elif cur:
+            buf.append(line)
+    flush()
+
+    def add(eco, name, ver, path):
+        key = (eco, name.lower(), ver)
+        if key in seen or not name or not ver:
+            return
+        seen.add(key)
+        out.append({"ecosystem": eco, "name": name, "version": ver, "path": path})
+
+    for path, body in files:
+        base = path.rsplit("/", 1)[-1].lower()
+        if base.startswith("requirements") or path.endswith("Pipfile.lock"):
+            if base.endswith(".lock"):
+                try:
+                    d = _json.loads(body)
+                    for grp in ("default", "develop"):
+                        for name, meta in (d.get(grp) or {}).items():
+                            v = str(meta.get("version") or "").lstrip("=<>!~ ")
+                            add("PyPI", name, v, path)
+                except Exception:
+                    pass
+            else:
+                for line in body.splitlines():
+                    line = line.split("#", 1)[0].strip()
+                    if not line or line.startswith("-") or line.startswith("http"):
+                        continue
+                    m = re.match(r"^([A-Za-z0-9_.\-]+)\s*(?:\[[^\]]+\])?\s*==\s*([^\s;,]+)", line)
+                    if m:
+                        add("PyPI", m.group(1), m.group(2), path)
+        elif base == "package-lock.json":
+            try:
+                d = _json.loads(body)
+                for key, meta in (d.get("packages") or {}).items():
+                    name = key.rsplit("node_modules/", 1)[-1] if "node_modules/" in key else ""
+                    if name and meta.get("version"):
+                        add("npm", name, str(meta["version"]), path)
+                for name, meta in (d.get("dependencies") or {}).items():
+                    if meta.get("version"):
+                        add("npm", name, str(meta["version"]), path)
+            except Exception:
+                pass
+        elif base == "go.mod":
+            block = False
+            for line in body.splitlines():
+                s = line.strip()
+                if s.startswith("require ("):
+                    block = True
+                    continue
+                if block and s == ")":
+                    block = False
+                    continue
+                if s.startswith("require ") or block:
+                    parts = s.replace("require ", "").split()
+                    if len(parts) >= 2 and re.match(r"^v\d", parts[1]):
+                        add("Go", parts[0], parts[1].lstrip("v"), path)
+        elif base == "cargo.lock":
+            name = ""
+            for line in body.splitlines():
+                s = line.strip()
+                if s.startswith("name = "):
+                    name = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("version = ") and name:
+                    add("crates.io", name, s.split("=", 1)[1].strip().strip('"'), path)
+                    name = ""
+        elif base == "composer.lock":
+            try:
+                d = _json.loads(body)
+                for grp in ("packages", "packages-dev"):
+                    for it in d.get(grp) or []:
+                        if it.get("name") and it.get("version"):
+                            add("Packagist", it["name"], str(it["version"]).lstrip("v"), path)
+            except Exception:
+                pass
+        elif base == "pyproject.toml":
+            in_deps = False
+            for line in body.splitlines():
+                s = line.strip()
+                if s.startswith("dependencies = ["):
+                    in_deps = True
+                if in_deps and s == "]":
+                    in_deps = False
+                    continue
+                if in_deps:
+                    m = re.match(r'["\']([A-Za-z0-9_.\-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=|>)\s*([0-9][^\s"\',;]*)', s)
+                    if m:
+                        add("PyPI", m.group(1), m.group(2), path)
+    return out
 
 
 def normalize_section(name, text):
@@ -455,10 +579,15 @@ def _win_findings(sections, add):
             "\n".join(sections.get("LOGS", "").splitlines()[:20]), "Проверить журнал безопасности.")
 
 
-def analyze(sections, baselines, server):
-    findings = _findings(sections, baselines, server)
+def analyze(sections, baselines, server, feed_findings=None):
+    findings = _findings(sections, baselines, server) + list(feed_findings or [])
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    findings.sort(key=lambda f: order.get(f["severity"], 9))
+    # CISA KEV always first regardless of CVSS; then severity, then EPSS/CVSS priority.
+    findings.sort(key=lambda f: (
+        0 if f.get("kev") else 1,
+        order.get(f.get("severity"), 9),
+        -int(f.get("priority") or 0),
+    ))
     return findings
 
 

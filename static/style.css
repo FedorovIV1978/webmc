@@ -232,6 +232,14 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .af-detail { color:var(--muted); font-size:12px; margin-top:5px; }
 .af-rec { color:#9ad1ff; font-size:12px; margin-top:5px; }
 .af-evidence { max-height:120px; overflow:auto; margin:6px 0 0; padding:6px 8px; background:#0b1016; border:1px solid #1d2836; border-radius:4px; font-size:11px; white-space:pre-wrap; word-break:break-word; }
+.af-tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10px; font-weight:700; font-family:monospace; background:#1e2633; color:#9aa8bb; border:1px solid #2d3b50; }
+.af-tag.kev { background:#5a1120; color:#ffd0d6; border-color:#c23a55; }
+.af-tag.epss { background:#23331e; color:#b6e39a; border-color:#4c6b3a; }
+.audit-feeds { padding:8px 14px; border-bottom:1px solid var(--border); background:#0d141d; max-height:220px; overflow:auto; font-size:12px; }
+.audit-feeds table { width:100%; border-collapse:collapse; }
+.audit-feeds td, .audit-feeds th { padding:4px 8px; text-align:left; border-bottom:1px solid #1c2736; }
+.audit-feed-ok { color:#8ee6a8; }
+.audit-feed-err { color:#ff9b9b; }
 .audit-st { font-size:11px; padding:2px 7px; border-radius:999px; }
 .audit-st.unchanged { background:#14301f; color:#8ee6a8; }
 .audit-st.changed { background:#4a2616; color:#ffb28a; }

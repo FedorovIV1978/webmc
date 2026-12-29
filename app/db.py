@@ -136,6 +136,70 @@ def init_db():
         auto_fix_allowed INTEGER DEFAULT 0,
         status TEXT DEFAULT 'open'
     )""")
+    for col, decl in [
+        ("cve", "TEXT DEFAULT ''"), ("cvss", "REAL"), ("epss", "REAL"),
+        ("percentile", "REAL"), ("kev", "INTEGER DEFAULT 0"),
+        ("source", "TEXT DEFAULT ''"), ("priority", "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            cur.execute("ALTER TABLE audit_findings ADD COLUMN " + col + " " + decl)
+        except Exception:
+            pass
+    # --- vulnerability feeds cache (NVD, Debian, Ubuntu, OSV/GHSA, EPSS, CISA KEV) ---
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_cache (
+        name TEXT PRIMARY KEY,
+        url TEXT DEFAULT '',
+        fetched_at INTEGER,
+        size INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        error TEXT DEFAULT ''
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_cves (
+        cve TEXT PRIMARY KEY,
+        cvss REAL,
+        severity TEXT DEFAULT '',
+        epss REAL,
+        percentile REAL,
+        kev INTEGER DEFAULT 0,
+        kev_due TEXT DEFAULT '',
+        kev_ransomware INTEGER DEFAULT 0,
+        description TEXT DEFAULT '',
+        published TEXT DEFAULT '',
+        updated_at INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_distro (
+        cve TEXT NOT NULL,
+        distro TEXT NOT NULL,
+        pkg TEXT NOT NULL,
+        fixed_version TEXT NOT NULL DEFAULT '',
+        status TEXT DEFAULT '',
+        urgency TEXT DEFAULT '',
+        usn TEXT DEFAULT '',
+        suite TEXT DEFAULT '',
+        updated_at INTEGER,
+        PRIMARY KEY (cve, distro, pkg, fixed_version, suite)
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_feed_distro_pkg ON feed_distro(distro, pkg)")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_epss (
+        cve TEXT PRIMARY KEY,
+        epss REAL,
+        percentile REAL
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_osv (
+        vuln_id TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS feed_watched (
+        pkg TEXT PRIMARY KEY,
+        updated_at INTEGER
+    )""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_runs_server ON audit_runs(server_id, ts DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_findings_run ON audit_findings(run_id)")
     conn.commit()
@@ -376,14 +440,55 @@ def save_findings(run_id, server_id, findings):
     ts = int(time.time())
     for f in findings:
         conn.execute("""INSERT INTO audit_findings
-                        (run_id,server_id,ts,severity,category,title,detail,evidence,recommendation,auto_fix_allowed,status)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        (run_id,server_id,ts,severity,category,title,detail,evidence,recommendation,auto_fix_allowed,status,
+                         cve,cvss,epss,percentile,kev,source,priority)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (run_id, server_id, ts, f.get("severity", "info"), f.get("category", ""),
                       f.get("title", ""), f.get("detail", ""), f.get("evidence", ""),
                       f.get("recommendation", ""), 1 if f.get("auto_fix_allowed") else 0,
-                      f.get("status", "open")))
+                      f.get("status", "open"), f.get("cve", ""), f.get("cvss"),
+                      f.get("epss"), f.get("percentile"), 1 if f.get("kev") else 0,
+                      f.get("source", ""), int(f.get("priority", 0))))
     conn.commit()
     conn.close()
+
+
+# --- feed cache helpers ---
+
+def get_feed_cache():
+    conn = get_conn()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM feed_cache ORDER BY name")]
+    conn.close()
+    return rows
+
+
+def set_feed_cache(name, url, status, size=0, error=""):
+    conn = get_conn()
+    conn.execute("""INSERT INTO feed_cache (name,url,fetched_at,size,status,error)
+                    VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(name) DO UPDATE SET
+                      url=excluded.url, fetched_at=excluded.fetched_at,
+                      size=excluded.size, status=excluded.status, error=excluded.error""",
+                 (name, url, int(time.time()), int(size), status, error or ""))
+    conn.commit()
+    conn.close()
+
+
+def update_watched_packages(pkgs):
+    conn = get_conn()
+    ts = int(time.time())
+    conn.executemany("INSERT INTO feed_watched (pkg,updated_at) VALUES (?,?) "
+                     "ON CONFLICT(pkg) DO UPDATE SET updated_at=excluded.updated_at",
+                     [(p, ts) for p in pkgs])
+    conn.commit()
+    conn.close()
+
+
+def get_watched_packages():
+    conn = get_conn()
+    rows = [r[0] for r in conn.execute("SELECT pkg FROM feed_watched")]
+    conn.close()
+    return set(rows)
 
 
 def get_audit_run(run_id):
@@ -403,7 +508,7 @@ def get_audit_run(run_id):
         run["sections_raw"] = json.loads(run.get("sections_json") or "{}")
     except Exception:
         run["sections_raw"] = {}
-    cur.execute("SELECT * FROM audit_findings WHERE run_id=? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, id",
+    cur.execute("SELECT * FROM audit_findings WHERE run_id=? ORDER BY kev DESC, priority DESC, CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, id",
                 (run_id,))
     run["findings"] = [dict(r) for r in cur.fetchall()]
     conn.close()

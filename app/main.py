@@ -15,6 +15,7 @@ import paramiko
 import db
 import agents
 import audit
+import feeds
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -908,13 +909,39 @@ async def api_audit_run(request):
     if not server:
         return web.json_response({"ok": False, "error": "server not found"}, status=404)
     t0 = time.time()
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    force_feeds = bool(data.get("refresh_feeds", False))
     sections, err = await audit.collect(server, ssh_exec, agent_exec)
     if not sections:
-        return web.json_response({"ok": False, "error": err or "сбор данных не удался"}, status=500)
+        return web.json_response({"ok": False, "error": err or "сбор данных не удалось"}, status=500)
+
+    # keep watched package set up to date before feed refresh/matching
+    pkgs = feeds.parse_packages(sections.get("PACKAGES", ""))
+    if pkgs:
+        await asyncio.to_thread(db.update_watched_packages, pkgs.keys())
+    cache = {r["name"]: r for r in db.get_feed_cache()}
+    need_core = force_feeds or any(not cache.get(n) or cache[n]["status"] != "ok" for n in ("kev", "epss", "debian", "ubuntu"))
+    if need_core:
+        # first-time indexing of ~105 MB Debian + ~462 MB Ubuntu takes ~1-3 min
+        try:
+            await asyncio.wait_for(feeds.refresh(force=force_feeds), timeout=240)
+        except Exception as e:
+            err = (err + "; " if err else "") + "обновление фидов: " + str(e)[:200]
+    elif any(not cache.get(n) or cache[n]["status"] != "ok" or
+             time.time() - (cache[n]["fetched_at"] or 0) > feeds.TTL.get(n, 86400)
+             for n in ("nvd", "ghsa")):
+        asyncio.create_task(feeds.refresh(only=("nvd", "ghsa")))
+    else:
+        asyncio.create_task(asyncio.to_thread(feeds.enrich_priority_cves, 12))
+
     baselines = db.get_baselines(sid)
     base_sections = {b["section"] for b in baselines}
     status = audit.section_status(sections, baselines)
-    findings = audit.analyze(sections, baselines, server)
+    feed_findings, feed_meta = await asyncio.to_thread(feeds.analyze_host, sections, server)
+    findings = audit.analyze(sections, baselines, server, feed_findings)
     counts = {}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
@@ -927,6 +954,7 @@ async def api_audit_run(request):
         "accepted": accept,
         "first_run": not bool(baselines),
         "sections": {k: {"fingerprint": v["fingerprint"], "status": v["status"]} for k, v in status.items()},
+        "feeds": {k: v for k, v in feed_meta.items() if k != "feeds"},
     }
     rid = db.create_audit_run(sid, server["name"], ok=1, elapsed_ms=elapsed_ms,
                               summary=summary, error=err, sections=sections)
@@ -935,12 +963,14 @@ async def api_audit_run(request):
                          audit.canon(sections[name]), rid)
     db.save_findings(rid, sid, findings)
     db.audit(sid, server["name"], "audit:run",
-             f"{len(findings)} findings, {len(to_save)} baselines, {elapsed_ms}ms", cert_identity(request))
+             f"{len(findings)} findings ({feed_meta.get('vulns', 0)} vulns, {feed_meta.get('kev', 0)} KEV), "
+             f"{len(to_save)} baselines, {elapsed_ms}ms", cert_identity(request))
     return web.json_response({
         "ok": True, "run_id": rid, "server_id": sid, "server_name": server["name"],
         "elapsed_ms": elapsed_ms, "collect_error": err,
         "first_run": summary["first_run"], "initialized": to_save,
         "accepted": accept, "counts": counts, "sections": status, "findings": findings,
+        "feeds": feed_meta,
     })
 
 
@@ -962,6 +992,26 @@ async def api_audit_accept(request):
         db.save_baseline(sid, name, audit.fingerprint(text), audit.canon(text), run["id"])
     db.audit(sid, server["name"], "audit:accept", f"приняты отпечатки из запуска #{run['id']}", cert_identity(request))
     return web.json_response({"ok": True, "accepted": sorted(sections.keys()), "run_id": run["id"]})
+
+
+async def api_audit_feeds(request):
+    return web.json_response({
+        "feeds": feeds.cache_status(),
+        "watched_packages": len(db.get_watched_packages()),
+    })
+
+
+async def api_audit_feeds_refresh(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    force = bool(data.get("force", True))
+    try:
+        res = await asyncio.wait_for(feeds.refresh(force=force), timeout=300)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e), "feeds": feeds.cache_status()}, status=500)
+    return web.json_response({"ok": True, "updated": res, "feeds": feeds.cache_status()})
 
 
 async def api_audit_report(request):
@@ -1148,6 +1198,8 @@ def make_app():
     app.router.add_post("/api/audit/run", api_audit_run)
     app.router.add_post("/api/audit/accept", api_audit_accept)
     app.router.add_get("/api/audit/runs", api_audit_runs)
+    app.router.add_get("/api/audit/feeds", api_audit_feeds)
+    app.router.add_post("/api/audit/feeds/refresh", api_audit_feeds_refresh)
     app.router.add_get("/api/audit/report/{id}", api_audit_report)
     app.router.add_get("/api/session", api_session_get)
     app.router.add_put("/api/session", api_session_put)
