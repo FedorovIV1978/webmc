@@ -525,8 +525,7 @@ async def async_copy(src_server, dst_server, src_path, dst_path):
             parent = dp.replace('\\', '/').rsplit('/', 1)[0] if '/' in dp.replace('\\', '/') else ''
             if parent:
                 await dst.mkdir(parent)
-            data = await src.read(sp)
-            await dst.write(dp, data)
+            await agents.copy_file_chunked(src, dst, sp, dp)
             copied.append(dp)
 
         async def copy_dir(sp, dp):
@@ -578,8 +577,7 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path):
             parent = dp.replace('\\', '/').rsplit('/', 1)[0] if '/' in dp.replace('\\', '/') else ''
             if parent:
                 await dst.mkdir(parent)
-            data = await src.read(sp)
-            await dst.write(dp, data)
+            await agents.copy_file_chunked(src, dst, sp, dp)
             copied.append(dp)
 
         async def copy_dir(sp, dp):
@@ -611,6 +609,35 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path):
         await dst.close()
 
 
+# --- copy jobs (big SSH transfers stream chunked; long copies run in background) ---
+_copy_jobs = {}
+_copy_jobs_lock = threading.Lock()
+
+
+def _copy_job_snapshot(job_id):
+    with _copy_jobs_lock:
+        j = _copy_jobs.get(job_id)
+        return dict(j) if j else None
+
+
+async def _run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key):
+    with _copy_jobs_lock:
+        j = _copy_jobs[job_id]; j["status"] = "running"; j["started_at"] = int(time.time())
+    try:
+        if src_paths:
+            res = await async_copy_many(src, dst, src_paths, dst_path)
+            db.audit(src["id"], src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
+        else:
+            res = await async_copy(src, dst, src_path, dst_path)
+            db.audit(src["id"], src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
+        with _copy_jobs_lock:
+            _copy_jobs[job_id].update({"status": "done", "result": res, "finished_at": int(time.time())})
+    except Exception as e:
+        traceback.print_exc()
+        with _copy_jobs_lock:
+            _copy_jobs[job_id].update({"status": "error", "error": str(e), "finished_at": int(time.time())})
+
+
 async def api_copy(request):
     data = await request.json()
     src_id = int(data.get("src_server_id"))
@@ -628,17 +655,38 @@ async def api_copy(request):
     if not src or not dst:
         return web.json_response({"error": "server not found"}, status=404)
     cert_key = cert_identity(request)
-    try:
-        if src_paths:
-            res = await async_copy_many(src, dst, src_paths, dst_path)
-            db.audit(src_id, src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
-        else:
-            res = await async_copy(src, dst, src_path, dst_path)
-            db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
-        return web.json_response(res)
-    except Exception as e:
-        traceback.print_exc()
-        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    background = bool(data.get("background", False))
+    if not background:
+        try:
+            if src_paths:
+                res = await async_copy_many(src, dst, src_paths, dst_path)
+                db.audit(src_id, src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
+            else:
+                res = await async_copy(src, dst, src_path, dst_path)
+                db.audit(src_id, src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
+            return web.json_response(res)
+        except Exception as e:
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    job_id = "cp_" + uuid.uuid4().hex[:12]
+    with _copy_jobs_lock:
+        _copy_jobs[job_id] = {
+            "id": job_id, "status": "queued", "src": src.get("name"), "dst": dst.get("name"),
+            "src_path": src_path, "dst_path": dst_path, "items": len(src_paths) or 1,
+            "created_at": int(time.time()), "started_at": None, "finished_at": None,
+            "error": "", "result": None,
+        }
+    asyncio.create_task(_run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key))
+    return web.json_response({"ok": True, "job_id": job_id, "status": "queued", "background": True})
+
+
+async def api_copy_job(request):
+    job_id = request.match_info["id"]
+    j = _copy_job_snapshot(job_id)
+    if not j:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.json_response(j)
 
 # --- system actions: Linux (SSH) + Windows (agent) ---
 
@@ -1305,6 +1353,7 @@ def make_app():
     app.router.add_put("/api/commands/{id}", api_command_update)
     app.router.add_get("/api/fs/list", api_fs_list)
     app.router.add_post("/api/copy", api_copy)
+    app.router.add_get("/api/copy/{id}", api_copy_job)
     app.router.add_post("/api/audit/run", api_audit_run)
     app.router.add_post("/api/audit/accept", api_audit_accept)
     app.router.add_get("/api/audit/runs", api_audit_runs)

@@ -1008,6 +1008,7 @@
       dst_server_id: dst.serverId,
       src_path: $("copySrcPath").value.trim(),
       dst_path: $("copyDstPath").value.trim(),
+      background: true,
     };
     if (copyPayload && copyPayload.src_paths && copyPayload.src_paths.length) {
       body.src_paths = copyPayload.src_paths;
@@ -1016,11 +1017,30 @@
     if ((!body.src_path && !(body.src_paths && body.src_paths.length)) || !body.dst_path) { $("copyMsg").textContent = 'Укажите источник и назначение'; return; }
     $("copyMsg").textContent = 'Копирование...';
     try {
-      const res = await api('/api/copy', {method:'POST', body: JSON.stringify(body)});
-      $("copyMsg").textContent = res.ok ? `Готово. Скопировано объектов: ${res.copied_count}. Цель: ${res.target}` : ('Ошибка: ' + (res.error||''));
-      // refresh FM on destination pane if open
-      if (dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
-      if (src.fm && src.fm.open) loadFM(src.id, src.fm.path);
+      const started = await api('/api/copy', {method:'POST', body: JSON.stringify(body)});
+      if (!started.background) {
+        $("copyMsg").textContent = started.ok ? `Готово. Скопировано объектов: ${started.copied_count}. Цель: ${started.target}` : ('Ошибка: ' + (started.error||''));
+        return;
+      }
+      const jobId = started.job_id;
+      $("copyMsg").textContent = `Фоновое копирование запущено (${jobId})...`;
+      for (;;) {
+        await new Promise(r => setTimeout(r, 1500));
+        const j = await api('/api/copy/' + encodeURIComponent(jobId));
+        if (j.status === 'queued' || j.status === 'running') {
+          $("copyMsg").textContent = `Копирование (${j.status})... ${j.items||1} объект(ов)`;
+          continue;
+        }
+        if (j.status === 'done') {
+          const res = j.result || {};
+          $("copyMsg").textContent = `Готово. Скопировано объектов: ${res.copied_count ?? '?'}. Цель: ${res.target || ''}`;
+          if (dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
+          if (src.fm && src.fm.open) loadFM(src.id, src.fm.path);
+        } else {
+          $("copyMsg").textContent = 'Ошибка: ' + (j.error || j.status);
+        }
+        break;
+      }
     } catch(e) {
       $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message);
     }

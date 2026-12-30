@@ -173,6 +173,9 @@ async def ws_agent(request):
 
 # ---------- remote file abstraction for copy ----------
 
+AGENT_COPY_LIMIT = 24 * 1024 * 1024  # keep under WS max_msg_size with base64 overhead
+
+
 class AgentFile:
     """Minimal SFTP-like interface over an agent."""
     def __init__(self, agent_id, base_path):
@@ -191,17 +194,24 @@ class AgentFile:
             raise RuntimeError(res.get("error", path))
         return res.get("items") or []
 
-    async def read(self, path):
+    async def read(self, path, max_bytes=None):
         import base64
-        res = await hub.call(self.agent_id, {"type": "file_read", "path": path}, timeout=120)
+        limit = AGENT_COPY_LIMIT if max_bytes is None else min(max_bytes, AGENT_COPY_LIMIT)
+        st = await self.stat(path)
+        if int(st.get("size") or 0) > limit:
+            raise RuntimeError(f"Файл слишком большой для передачи через агент ({st.get('size')} байт, лимит {limit}). "
+                               "Используйте прямой канал (scp/rsync) для больших файлов.")
+        res = await hub.call(self.agent_id, {"type": "file_read", "path": path}, timeout=300)
         if not res.get("ok"):
             raise RuntimeError(res.get("error", path))
         return base64.b64decode(res.get("data", ""))
 
     async def write(self, path, data):
         import base64
+        if len(data) > AGENT_COPY_LIMIT:
+            raise RuntimeError(f"Файл слишком большой для передачи через агент ({len(data)} байт, лимит {AGENT_COPY_LIMIT}).")
         res = await hub.call(self.agent_id, {"type": "file_write", "path": path,
-                                             "data": base64.b64encode(data).decode("ascii")}, timeout=120)
+                                             "data": base64.b64encode(data).decode("ascii")}, timeout=300)
         if not res.get("ok"):
             raise RuntimeError(res.get("error", path))
 
@@ -231,10 +241,13 @@ class SSHFile:
         import stat as statmod
         return [{"name": a.filename, "is_dir": statmod.S_ISDIR(a.st_mode), "size": a.st_size} for a in attrs]
 
-    async def read(self, path):
+    async def read(self, path, max_bytes=None):
         def _read():
             with self.sftp.open(path, "rb") as f:
-                return f.read()
+                data = f.read() if max_bytes is None else f.read(max_bytes)
+                if max_bytes is not None and f.read(1):
+                    raise RuntimeError(f"Файл слишком большой для буферизованного чтения (> {max_bytes} байт)")
+                return data
         return await self.loop.run_in_executor(None, _read)
 
     async def write(self, path, data):
@@ -246,6 +259,12 @@ class SSHFile:
     async def mkdir(self, path):
         await self.loop.run_in_executor(None, self.client.exec_command, f"mkdir -p {shlex.quote(path)}")
 
+    async def put_from_local(self, local_path, remote_path):
+        await self.loop.run_in_executor(None, self.sftp.put, local_path, remote_path)
+
+    async def get_to_local(self, remote_path, local_path):
+        await self.loop.run_in_executor(None, self.sftp.get, remote_path, local_path)
+
     async def close(self):
         try:
             await self.loop.run_in_executor(None, self.sftp.close)
@@ -255,3 +274,26 @@ class SSHFile:
             await self.loop.run_in_executor(None, self.client.close)
         except Exception:
             pass
+
+
+async def copy_file_chunked(src, dst, sp, dp, chunk=4 * 1024 * 1024):
+    """Copy one file. SSH<->SSH streams in chunks; agent/mixed path is size-limited."""
+    if isinstance(src, SSHFile) and isinstance(dst, SSHFile):
+        def _copy():
+            with src.sftp.open(sp, "rb") as rf, dst.sftp.open(dp, "wb") as wf:
+                while True:
+                    b = rf.read(chunk)
+                    if not b:
+                        break
+                    wf.write(b)
+        await src.loop.run_in_executor(None, _copy)
+        return
+    st = await src.stat(sp)
+    size = int(st.get("size") or 0)
+    limit = AGENT_COPY_LIMIT
+    if size > limit:
+        raise RuntimeError(
+            f"Файл слишком большой для передачи через агент/смешанный канал "
+            f"({size} байт, лимит {limit}). Для больших файлов используйте прямой rsync/scp между SSH-хостами.")
+    data = await src.read(sp, max_bytes=limit)
+    await dst.write(dp, data)
