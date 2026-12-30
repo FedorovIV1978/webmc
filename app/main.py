@@ -17,6 +17,7 @@ import agents
 import audit
 import feeds
 import remediate
+import telegram as tg
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -1452,6 +1453,190 @@ async def api_remediation_apply(request):
     return web.json_response(res, status=status_code)
 
 
+# --- Telegram informer / one-time-nonce approval bridge ---
+
+def _bot_binding(request):
+    """Authenticate the bridge by its mTLS cert_key and return the bound chat_id."""
+    cert_key = cert_identity(request)
+    if cert_key == "local":
+        return None, cert_key
+    return tg.get_binding(cert_key), cert_key
+
+
+def _operator_chat(cert_key):
+    bindings = tg.all_bindings()
+    for b in bindings:
+        if b.get("enabled"):
+            return b["chat_id"]
+    return None
+
+
+async def api_telegram_status(request):
+    return web.json_response(tg.status())
+
+
+async def api_telegram_bind(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    try:
+        res = tg.bind(data.get("chat_id"), data.get("cert_key"),
+                      label=data.get("label", ""), created_by=cert_identity(request))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True, "binding": res})
+
+
+async def api_telegram_inform(request):
+    data = await request.json()
+    cert_key = cert_identity(request)
+    chat_id = str(data.get("chat_id") or _operator_chat(cert_key) or "").strip()
+    text = str(data.get("message") or "").strip()
+    if not chat_id or not text:
+        return web.json_response({"error": "chat_id и message обязательны"}, status=400)
+    return web.json_response(tg.create_info(chat_id, text, cert_key))
+
+
+async def api_remediation_request_approval(request):
+    """Create a one-time-nonce Telegram approval for an exact manual apt command."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    mode = str(data.get("mode") or "manual")
+    if mode != "manual":
+        return web.json_response({"error": "Telegram-подтверждение доступно только для ручного режима"}, status=400)
+    server = db.get_server(sid)
+    if not server:
+        return web.json_response({"error": "server not found"}, status=404)
+    cert_key = cert_identity(request)
+    chat_id = str(data.get("chat_id") or _operator_chat(cert_key) or "").strip()
+    if not chat_id:
+        return web.json_response({"error": "нет привязки cert_key -> chat_id; сначала /api/telegram/bind"}, status=400)
+    run, findings = tg.remediate.get_latest_report(sid)
+    if not run:
+        return web.json_response({"error": "сначала проведите аудит этого сервера"}, status=400)
+    plan = remediate.build_plan(server, findings, run["sections"],
+                                selected_cves=data.get("cves") or None)
+    if not plan.get("ok"):
+        return web.json_response(plan, status=400)
+    items = dict(plan["manual"])
+    packages = data.get("packages") or None
+    if packages:
+        items = {p: v for p, v in items.items() if p in set(packages)}
+    if not items:
+        return web.json_response({"error": "нет пакетов для ручного подтверждения"}, status=400)
+    # Only the exact command from the plan may be approved.
+    command = remediate.manual_command(items)
+    res = tg.create_approval(server, plan, "manual", items, command, findings, cert_key, chat_id)
+    return web.json_response(res)
+
+
+async def api_telegram_pending(request):
+    binding, cert_key = _bot_binding(request)
+    if not binding:
+        tg.event(cert_key, "", "", "pending:denied", "unbound bot cert")
+        return web.json_response({"error": "bot cert not bound"}, status=403)
+    return web.json_response({"chat_id": binding["chat_id"],
+                              "items": tg.pending(binding["chat_id"])})
+
+
+async def api_telegram_ack(request):
+    binding, cert_key = _bot_binding(request)
+    if not binding:
+        return web.json_response({"error": "bot cert not bound"}, status=403)
+    data = await request.json()
+    return web.json_response(tg.ack(binding["chat_id"], str(data.get("nonce") or ""),
+                                    str(data.get("message_id") or "")))
+
+
+async def _execute_approval(row):
+    snap = json.loads(row["plan_json"] or "{}")
+    server = db.get_server(int(row["server_id"]))
+    if not server or snap.get("mode") != "manual":
+        return {"ok": False, "status": "blocked", "error": "сервер или план недоступны"}
+    items = json.loads(row["packages_json"] or "{}")
+    command = row["command"]
+    # Recompute the exact command from the snapshot plan to detect tampering.
+    expected = remediate.manual_command({p: items[p] for p in items})
+    if expected != command or hashlib.sha256(command.encode()).hexdigest()[:16] != row["command_hash"]:
+        return {"ok": False, "status": "blocked", "error": "команда не совпадает с подписанной"}
+    res = await asyncio.to_thread(
+        remediate.apply_remediation, server, snap["plan"], "manual", ssh_exec,
+        True, row["command_hash"], sorted(items.keys()))
+    conn = db.get_conn()
+    try:
+        cur = conn.execute("""INSERT INTO remediation_jobs
+            (ts,server_id,server_name,mode,status,packages_json,preflight_json,rollback_json,output,cert_key)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (int(time.time()), server["id"], server["name"], "manual", res.get("status", "failed"),
+             json.dumps(res.get("packages") or {}, ensure_ascii=False),
+             json.dumps(res.get("preflight") or {}, ensure_ascii=False),
+             json.dumps({"rollback_command": res.get("rollback_command", ""),
+                         "rolled_back": res.get("rolled_back", False)}, ensure_ascii=False),
+             res.get("output", ""), "tg:" + row["chat_id"] + ":" + row["nonce"][:8]))
+        job_id = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    res["job_id"] = job_id
+    db.audit(server["id"], server["name"], "remediate:manual:telegram",
+             f"{res.get('status')} ({len(items)} pkg): {','.join(sorted(items))}",
+             "tg:" + row["chat_id"] + ":" + row["nonce"][:8])
+    return res
+
+
+async def api_telegram_callback(request):
+    binding, cert_key = _bot_binding(request)
+    if not binding:
+        tg.event(cert_key, "", "", "callback:denied", "unbound bot cert")
+        return web.json_response({"error": "bot cert not bound"}, status=403)
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    nonce = str(data.get("nonce") or "").strip()
+    action = str(data.get("action") or "").strip()
+    chat_id = str(data.get("chat_id") or "").strip()
+    if chat_id != binding["chat_id"]:
+        tg.event(cert_key, chat_id, nonce, "callback:denied", "chat_id mismatch")
+        return web.json_response({"error": "chat_id mismatch"}, status=403)
+    if action not in ("approve", "cancel"):
+        return web.json_response({"error": "unknown action"}, status=400)
+    row = tg.claim_nonce(nonce, chat_id)
+    if not row:
+        tg.event(cert_key, chat_id, nonce, "callback:replay", action)
+        return web.json_response({"ok": False, "error": "nonce недействителен, истёк или уже использован"},
+                                 status=409)
+    tg.event(cert_key, chat_id, nonce, "callback:" + action, row["server_name"])
+    try:
+        if action == "cancel":
+            result = {"ok": True, "status": "cancelled", "error": "отменено оператором"}
+            tg.finish_approval(nonce, "cancelled", result)
+            text = f"❌ Отменено: {row['server_name']} ({row['mode']}). Ничего не изменялось."
+        else:
+            result = await _execute_approval(row)
+            status = "approved" if result.get("ok") else ("failed" if result.get("status") == "rolled_back" else "blocked")
+            tg.finish_approval(nonce, status, result)
+            pkgs = ", ".join(sorted(json.loads(row["packages_json"] or "{}")))
+            if result.get("ok"):
+                text = (f"✅ Применено: {row['server_name']} · {pkgs} "
+                        f"(задание #{result.get('job_id')}). Версии проверены, откат подготовлен.")
+            else:
+                text = (f"⚠️ Не применено: {row['server_name']} · {pkgs}. "
+                        f"{result.get('error') or result.get('status')}")
+    except Exception as e:
+        traceback.print_exc()
+        result = {"ok": False, "status": "error", "error": str(e)}
+        tg.finish_approval(nonce, "error", result)
+        text = f"⚠️ Ошибка выполнения: {e}"
+    return web.json_response({"ok": bool(result.get("ok")), "action": action,
+                              "status": result.get("status"), "text": text,
+                              "answer": text[:200], "result": result})
+
+
 async def api_audit_report(request):
     rid = int(request.match_info["id"])
     run = db.get_audit_run(rid)
@@ -1615,6 +1800,7 @@ def make_app():
     db.init_db()
     remediate.init_remediation_tables()
     remediate.seed_whitelist()
+    tg.init_tables()
     seed_default_servers()
     app = web.Application(middlewares=[security_headers])
     app.router.add_get("/", index)
@@ -1647,6 +1833,13 @@ def make_app():
     app.router.add_delete("/api/remediation/whitelist", api_remediation_whitelist)
     app.router.add_post("/api/remediation/plan", api_remediation_plan)
     app.router.add_post("/api/remediation/apply", api_remediation_apply)
+    app.router.add_get("/api/telegram/status", api_telegram_status)
+    app.router.add_post("/api/telegram/bind", api_telegram_bind)
+    app.router.add_post("/api/telegram/inform", api_telegram_inform)
+    app.router.add_post("/api/remediation/request-approval", api_remediation_request_approval)
+    app.router.add_get("/api/telegram/pending", api_telegram_pending)
+    app.router.add_post("/api/telegram/ack", api_telegram_ack)
+    app.router.add_post("/api/telegram/callback", api_telegram_callback)
     app.router.add_get("/api/remediation/jobs", api_remediation_jobs)
     app.router.add_get("/api/session", api_session_get)
     app.router.add_put("/api/session", api_session_put)

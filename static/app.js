@@ -1454,11 +1454,38 @@
         ${isAuto ? '<div class="rem-ok">Перед применением: проверка root/apt/dpkg-лок/диск + <code>apt-get -s</code>, сохранение версий и команды отката. При ошибке — автоматический откат.</div>' : ''}
         <div class="row" style="margin-top:10px">
           <button class="btn primary" id="remApply" ${!cmd || count===0 ? 'disabled' : ''}>Применить (${count})</button>
+          ${!isAuto && cmd ? '<button class="btn" id="remTelegram">Запросить в Telegram</button>' : ''}
           <span class="muted" id="remResult"></span>
         </div>
       </div>`;
     const btn = $("remApply");
     if (btn) btn.addEventListener('click', applyRemediation);
+    const tgBtn = $("remTelegram");
+    if (tgBtn) tgBtn.addEventListener('click', requestTelegramApproval);
+  }
+
+  async function requestTelegramApproval() {
+    const sid = Number($("auditServer")?.value || 0);
+    $("remResult").textContent = 'Создаём одноразовый запрос в Telegram...';
+    try {
+      const d = await api('/api/remediation/request-approval', {
+        method:'POST', body: JSON.stringify({server_id: sid, mode: 'manual'})
+      });
+      $("remResult").innerHTML = `<span class="rem-ok">Отправлено в Telegram (chat_id ${esc(d.chat_id)}, действует 15 мин, одноразовый nonce ${esc((d.nonce||'').slice(0,8))}…)</span>`;
+    } catch(e) {
+      $("remResult").innerHTML = `<span class="rem-warn">${esc(e.message)}</span>`;
+    }
+  }
+
+  async function renderRemTgStatus() {
+    const box = $("remTgStatusBox");
+    box.classList.toggle('hidden');
+    if (box.classList.contains('hidden')) return;
+    const d = await api('/api/telegram/status');
+    const bindings = d.bindings || [];
+    box.innerHTML = `<div class="muted" style="margin-bottom:6px">Привязка сертификата бота → chat_id · одноразовые nonce подтверждений</div>
+      <div class="rem-code">${bindings.length ? bindings.map(b => `${esc(b.cert_key)} → chat_id ${esc(b.chat_id)} (${esc(b.label||'без подписи')})`).join('<br>') : 'Привязок пока нет: bind через /api/telegram/bind'}</div>
+      <div class="muted" style="margin-top:6px">Очередь: ${Object.entries(d.counts||{}).map(([k,v])=>`${esc(k)}=${v}`).join(', ')||'пусто'}</div>`;
   }
 
   async function applyRemediation() {
@@ -1803,6 +1830,7 @@
     $("remPlan").addEventListener('click', loadRemPlan);
     $("remWhitelistBtn").addEventListener('click', renderRemWhitelist);
     $("remJobsBtn").addEventListener('click', renderRemJobs);
+    $("remTgStatusBtn").addEventListener('click', renderRemTgStatus);
     document.querySelectorAll('input[name="remMode"]').forEach(el =>
       el.addEventListener('change', () => { remMode = el.value; renderRemPlan(); }));
     $("auditAccept").addEventListener('click', acceptAuditBaseline);

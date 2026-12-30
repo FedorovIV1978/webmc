@@ -1,0 +1,18 @@
+[Unit]
+Description=mc-web Telegram informer/approval bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=MCWEB_BOT_CONF=/opt/mcweb-telegram-bot/bot.conf
+ExecStart=/usr/bin/python3 /opt/mcweb-telegram-bot/mcweb-telegram-bot.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/mcweb-telegram-bot
+
+[Install]
+WantedBy=multi-user.target

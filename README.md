@@ -104,6 +104,32 @@ bash deploy/setup-p2p.sh
 
 Для хоста mc-web с `127.0.0.1` в БД задаётся внешний адрес через `MCWEB_P2P_SELF_HOST` (по умолчанию `45.143.139.200`); ключ — через `MCWEB_P2P_KEY`. Доступность P2P кешируется на 5 минут и проверяется перед копированием; при ошибке rsync возвращается явная ошибка (без молчаливого дублирования передачи).
 
+## Telegram-информер и подтверждения (каркас)
+
+Бот живёт отдельно от mc-web (например, на `132.243.195.2`, где есть доступ к `api.telegram.org`); **токен бота не хранится в mc-web**, и mc-web не обращается к Telegram. Связь — mTLS:
+
+```
+operator (mc-web UI) ──► POST /api/remediation/request-approval ──► one-time nonce + chat_id
+bot (mTLS cert) ──► GET /api/telegram/pending ──► сообщение + кнопки ✅/❌
+operator (Telegram) ──► callback ──► bot ──► POST /api/telegram/callback ──► точный apt-план
+```
+
+Безопасность: один `cert_key` бота привязан к одному `chat_id` (`/api/telegram/bind`); nonce одноразовый (атомарный `UPDATE` в SQLite), живёт 15 минут, привязан к `chat_id`; применяется только та команда, чей SHA-256 показан в сообщении; все события пишутся в `telegram_events` и `audit`. Текст на русском с перефразом риска формируется детерминированно (`app/telegram.py`), позже можно подключить модель.
+
+Подключение бота (когда будет токен):
+
+```bash
+# на mc-web: выпустить отдельный сертификат для bridge
+bash deploy/ca-ops.sh issue mcweb-tg-bridge 365
+# привязать cert_key сертификата к вашему chat_id (см. /api/session)
+curl -sk --cert certs/client.crt --key certs/client.key \
+  -H 'Content-Type: application/json' \
+  -d '{"cert_key":"<16 hex из /api/session bridge-сертификата>","chat_id":"<ваш chat_id>"}' \
+  https://cons.docentnecod.ru/api/telegram/bind
+# на хосте бота: /opt/mcweb-telegram-bot/bot.conf (chmod 600) с TG_BOT_TOKEN,
+# MCWEB_API, MCWEB_CERT, MCWEB_KEY, TG_CHAT_ID, затем deploy/mcweb-telegram-bot.service
+```
+
 ## Горячие клавиши
 
 | Клавиша | Действие |

@@ -101,6 +101,12 @@ def is_protected(pkg):
     return any(pkg == p or pkg.startswith(p) for p in PROTECTED_PREFIXES)
 
 
+def manual_command(items):
+    """Exact apt command used for manual confirmation hashes."""
+    return ("DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --allow-downgrades " +
+            " ".join(shlex.quote(f"{p}={v['fixed']}") for p, v in items.items()))
+
+
 def get_latest_report(server_id):
     conn = db.get_conn()
     run = conn.execute("SELECT * FROM audit_runs WHERE server_id=? ORDER BY id DESC LIMIT 1",
@@ -333,8 +339,7 @@ def apply_remediation(server, plan, mode, ssh_exec_fn, confirm=False, command_ha
             items = {p: v for p, v in items.items() if p in set(packages)}
         if not items:
             return {"ok": False, "status": "blocked", "error": "нет пакетов для ручного исправления"}
-        actual_cmd = ("DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --allow-downgrades " +
-                      " ".join(shlex.quote(f"{p}={v['fixed']}") for p, v in items.items()))
+        actual_cmd = manual_command(items)
         expected = hashlib.sha256(actual_cmd.encode()).hexdigest()[:16]
         if command_hash and command_hash != expected:
             return {"ok": False, "status": "blocked", "error": "команда изменилась — пересмотрите план"}
