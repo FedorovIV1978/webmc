@@ -1028,12 +1028,14 @@
         await new Promise(r => setTimeout(r, 1500));
         const j = await api('/api/copy/' + encodeURIComponent(jobId));
         if (j.status === 'queued' || j.status === 'running') {
-          $("copyMsg").textContent = `Копирование (${j.status})... ${j.items||1} объект(ов)`;
+          const mode = j.result?.mode ? ` · ${j.result.mode}` : '';
+          $("copyMsg").textContent = `Копирование (${j.status}${mode})... ${j.items||1} объект(ов)` +
+            (j.progress ? ` · ${j.progress}` : '');
           continue;
         }
         if (j.status === 'done') {
           const res = j.result || {};
-          $("copyMsg").textContent = `Готово. Скопировано объектов: ${res.copied_count ?? '?'}. Цель: ${res.target || ''}`;
+          $("copyMsg").textContent = `Готово${res.mode ? ` (${res.mode})` : ''}. Скопировано объектов: ${res.copied_count ?? '?'}. Цель: ${res.target || ''}`;
           if (dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
           if (src.fm && src.fm.open) loadFM(src.id, src.fm.path);
         } else {

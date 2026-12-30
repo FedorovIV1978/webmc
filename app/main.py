@@ -479,6 +479,237 @@ async def make_file_iface(server):
     return agents.SSHFile(client, loop)
 
 
+def _ssh_cmd(server):
+    key = os.path.expanduser(server.get("key_path") or "/root/.ssh/id_ed25519")
+    port = int(server.get("port") or 22)
+    user = server.get("username") or "root"
+    host = server.get("host") or "127.0.0.1"
+    return ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=10", "-i", key, "-p", str(port), f"{user}@{host}"]
+
+
+async def _run_pipe_copy(src_server, dst_server, src_path, dst_path):
+    """Stream copy via tar pipe over two SSH sessions (memory-safe, no Python buffering)."""
+    if is_agent(src_server) or is_agent(dst_server):
+        return None  # not applicable
+    src_path = _normpath(src_path)
+    dst_path = _normpath(dst_path)
+    # determine if source is dir
+    src_iface = await make_file_iface(src_server)
+    try:
+        st = await src_iface.stat(src_path)
+        is_dir = st.get("is_dir")
+        size = int(st.get("size") or 0)
+    finally:
+        await src_iface.close()
+    base = _basename(src_path)
+    if is_dir:
+        parent = _parentpath(src_path)
+        # stream directory
+        src_cmd = _ssh_cmd(src_server) + ["--", "tar cf - -C " + shlex.quote(parent) + " " + shlex.quote(base)]
+        dst_cmd = _ssh_cmd(dst_server) + ["--", "mkdir -p " + shlex.quote(dst_path) + " && tar xf - -C " + shlex.quote(dst_path)]
+    else:
+        # single file: stream via cat
+        # decide target path
+        dst_iface = await make_file_iface(dst_server)
+        try:
+            try:
+                dst_st = await dst_iface.stat(dst_path)
+                dst_is_dir = dst_st.get("is_dir")
+            except Exception:
+                dst_is_dir = False
+        finally:
+            await dst_iface.close()
+        target = _joinpath(dst_path, base) if dst_is_dir else dst_path
+        parent = target.replace('\\','/').rsplit('/',1)[0] if '/' in target.replace('\\','/') else ''
+        if parent:
+            # ensure parent
+            d_iface = await make_file_iface(dst_server)
+            try:
+                await d_iface.mkdir(parent)
+            finally:
+                await d_iface.close()
+        src_cmd = _ssh_cmd(src_server) + ["--", "cat -- " + shlex.quote(src_path)]
+        dst_cmd = _ssh_cmd(dst_server) + ["--", "cat > " + shlex.quote(target)]
+        dst_path = target
+
+    proc_src = await asyncio.create_subprocess_exec(
+        *src_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    proc_dst = await asyncio.create_subprocess_exec(
+        *dst_cmd, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+
+    async def pump():
+        assert proc_src.stdout and proc_dst.stdin
+        try:
+            while True:
+                chunk = await proc_src.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                proc_dst.stdin.write(chunk)
+                await proc_dst.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                proc_dst.stdin.close()
+                await proc_dst.stdin.wait_closed()
+            except Exception:
+                pass
+
+    async def read_all(stream):
+        return await stream.read() if stream else b''
+
+    pump_task = asyncio.create_task(pump())
+    src_err_task = asyncio.create_task(read_all(proc_src.stderr))
+    dst_err_task = asyncio.create_task(read_all(proc_dst.stderr))
+    await proc_src.wait()
+    await pump_task
+    await proc_dst.wait()
+    src_err = await src_err_task
+    dst_err = await dst_err_task
+    if proc_src.returncode != 0:
+        raise RuntimeError(f"source stream failed (rc={proc_src.returncode}): {src_err.decode(errors='replace')[-500:]}")
+    if proc_dst.returncode != 0:
+        raise RuntimeError(f"dest stream failed (rc={proc_dst.returncode}): {dst_err.decode(errors='replace')[-500:]}")
+    return {"ok": True, "copied_count": 1, "target": dst_path, "mode": "ssh-pipe", "is_dir": is_dir}
+
+
+# --- P2P rsync between SSH hosts (direct host->host, resumable, zero Python buffering) ---
+P2P_KEY = os.environ.get("MCWEB_P2P_KEY", "/root/.ssh/mcweb-p2p_ed25519")
+P2P_SELF_HOST = os.environ.get("MCWEB_P2P_SELF_HOST", "45.143.139.200")
+_p2p_probe_cache = {}   # (src_id, dst_id) -> (bool, ts)
+
+
+def _p2p_endpoint(server):
+    """Return (user, host, port) reachable from other hosts, or None for tunnel/agent."""
+    if not server or is_agent(server):
+        return None
+    host = server.get("host") or "127.0.0.1"
+    port = int(server.get("port") or 22)
+    user = server.get("username") or "root"
+    if host in ("127.0.0.1", "localhost"):
+        # reverse-tunnel slots (e.g. kseniya :2255) terminate on the mc-web host only
+        if port != 22:
+            return None
+        host = P2P_SELF_HOST
+    return (user, host, port)
+
+
+def _p2p_ssh_opts(port):
+    return ("ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 "
+            f"-i {shlex.quote(P2P_KEY)} -p {int(port)}")
+
+
+async def _p2p_probe(src_server, dst_server):
+    key = (int(src_server["id"]), int(dst_server["id"]))
+    cached = _p2p_probe_cache.get(key)
+    if cached and time.time() - cached[1] < 300:
+        return cached[0]
+    dst_ep = _p2p_endpoint(dst_server)
+    if not _p2p_endpoint(src_server) or not dst_ep:
+        _p2p_probe_cache[key] = (False, time.time())
+        return False
+    du, dh, dp = dst_ep
+    inner = ("command -v rsync >/dev/null 2>&1 && " +
+             _p2p_ssh_opts(dp) + " " + shlex.quote(f"{du}@{dh}") + " true")
+    cmd = _ssh_cmd(src_server) + ["--", inner]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.wait(), timeout=20)
+        ok = proc.returncode == 0
+    except Exception:
+        ok = False
+    _p2p_probe_cache[key] = (ok, time.time())
+    return ok
+
+
+async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=None):
+    """Run rsync on src host, pushing directly to dst host over SSH."""
+    dst_ep = _p2p_endpoint(dst_server)
+    if not dst_ep:
+        raise RuntimeError("P2P endpoint unavailable")
+    du, dh, dp = dst_ep
+    src_path = _normpath(src_path)
+    dst_path = _normpath(dst_path)
+
+    src_iface = await make_file_iface(src_server)
+    try:
+        st = await src_iface.stat(src_path)
+        is_dir = bool(st.get("is_dir"))
+    finally:
+        await src_iface.close()
+
+    dst_iface = await make_file_iface(dst_server)
+    try:
+        try:
+            dst_is_dir = bool((await dst_iface.stat(dst_path)).get("is_dir"))
+        except Exception:
+            dst_is_dir = False
+    finally:
+        await dst_iface.close()
+
+    base = _basename(src_path)
+    if is_dir:
+        parent = _parentpath(dst_path)
+        target = _joinpath(dst_path, base) if dst_is_dir else dst_path
+        # ensure parent exists; rsync creates the target directory itself
+        if parent:
+            d = await make_file_iface(dst_server)
+            try:
+                await d.mkdir(parent)
+            finally:
+                await d.close()
+        src_arg = src_path.rstrip('/') + '/'
+    else:
+        target = _joinpath(dst_path, base) if dst_is_dir else dst_path
+        parent = target.replace('\\', '/').rsplit('/', 1)[0] if '/' in target.replace('\\', '/') else ''
+        if parent:
+            d = await make_file_iface(dst_server)
+            try:
+                await d.mkdir(parent)
+            finally:
+                await d.close()
+        src_arg = src_path
+
+    inner_rsync = ("rsync -a --partial --info=progress2 -e " +
+                   shlex.quote(_p2p_ssh_opts(dp)) + " -- " +
+                   shlex.quote(src_arg) + " " +
+                   shlex.quote(f"{du}@{dh}:{target}"))
+    cmd = _ssh_cmd(src_server) + ["--", inner_rsync]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    progress = {}
+    async def read_err():
+        assert proc.stderr
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            txt = line.decode("utf-8", errors="replace").strip()
+            if not txt:
+                continue
+            if "%" in txt and progress_cb:
+                # rsync --info=progress2 emits carriage-return separated progress blocks
+                for part in txt.replace("\r", "\n").split("\n"):
+                    if "%" in part:
+                        progress["line"] = part.strip()
+                        try:
+                            progress_cb(progress["line"])
+                        except Exception:
+                            pass
+    err_task = asyncio.create_task(read_err())
+    out_task = asyncio.create_task(proc.stdout.read() if proc.stdout else asyncio.sleep(0, result=b""))
+    await proc.wait()
+    out = await out_task
+    await err_task
+    if proc.returncode != 0:
+        tail = (out or b"").decode("utf-8", errors="replace")[-600:]
+        raise RuntimeError(f"P2P rsync failed (rc={proc.returncode}): {tail}")
+    return {"ok": True, "copied_count": 1, "target": target,
+            "mode": "p2p-rsync", "is_dir": is_dir}
+
+
 async def api_fs_list(request):
     server_id = int(request.query.get('server_id', '0'))
     path = (request.query.get('path') or '').strip()
@@ -509,8 +740,19 @@ async def api_fs_list(request):
         await iface.close()
 
 
-async def async_copy(src_server, dst_server, src_path, dst_path):
+async def async_copy(src_server, dst_server, src_path, dst_path, progress_cb=None):
     """Generic file/dir copy between SSH and agent-backed servers."""
+    if not is_agent(src_server) and not is_agent(dst_server):
+        if await _p2p_probe(src_server, dst_server):
+            return await _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb)
+        # SSH->SSH stream via pipe (no Python buffering / no SFTP whole-file read).
+        try:
+            res = await _run_pipe_copy(src_server, dst_server, src_path, dst_path)
+            if res:
+                return res
+        except Exception:
+            # fall back to SFTP chunked
+            traceback.print_exc()
     src = await make_file_iface(src_server)
     dst = await make_file_iface(dst_server)
     copied = []
@@ -552,14 +794,50 @@ async def async_copy(src_server, dst_server, src_path, dst_path):
                 pass
             target = _joinpath(dst_path, _basename(src_path)) if dst_is_dir else dst_path
             await copy_file(src_path, target)
-        return {"ok": True, "copied_count": len(copied), "target": target}
+        return {"ok": True, "copied_count": len(copied), "target": target, "mode": "sftp-chunked"}
     finally:
         await src.close()
         await dst.close()
 
 
-async def async_copy_many(src_server, dst_server, src_paths, dst_path):
+async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_cb=None):
     """Copy multiple source paths (files/dirs) into dst_path directory."""
+    if not is_agent(src_server) and not is_agent(dst_server):
+        if await _p2p_probe(src_server, dst_server):
+            di = await make_file_iface(dst_server)
+            try:
+                await di.mkdir(dst_path)
+            finally:
+                await di.close()
+            copied = []
+            for sp in src_paths:
+                sp = _normpath(sp)
+                if not sp:
+                    continue
+                res = await _run_p2p_copy(src_server, dst_server, sp, dst_path, progress_cb)
+                copied.append(res.get("target", sp))
+            return {"ok": True, "copied_count": len(copied), "target": dst_path,
+                    "items": len(src_paths), "mode": "p2p-rsync"}
+        # Fast path for SSH->SSH: stream each item via tar/cat pipe.
+        try:
+            # ensure dst exists
+            dst_iface = await make_file_iface(dst_server)
+            try:
+                await dst_iface.mkdir(dst_path)
+            finally:
+                await dst_iface.close()
+            copied = []
+            for sp in src_paths:
+                sp = _normpath(sp)
+                if not sp:
+                    continue
+                res = await _run_pipe_copy(src_server, dst_server, sp, dst_path)
+                copied.append(res.get("target", sp))
+            return {"ok": True, "copied_count": len(copied), "target": dst_path, "items": len(src_paths), "mode": "ssh-pipe"}
+        except Exception:
+            traceback.print_exc()
+            # fall back to SFTP chunked below
+
     src = await make_file_iface(src_server)
     dst = await make_file_iface(dst_server)
     copied = []
@@ -603,7 +881,7 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path):
                 await copy_dir(sp, target)
             else:
                 await copy_file(sp, target)
-        return {"ok": True, "copied_count": len(copied), "target": dst_path, "items": len(src_paths)}
+        return {"ok": True, "copied_count": len(copied), "target": dst_path, "items": len(src_paths), "mode": "sftp-chunked"}
     finally:
         await src.close()
         await dst.close()
@@ -623,12 +901,16 @@ def _copy_job_snapshot(job_id):
 async def _run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key):
     with _copy_jobs_lock:
         j = _copy_jobs[job_id]; j["status"] = "running"; j["started_at"] = int(time.time())
+    def on_progress(line):
+        with _copy_jobs_lock:
+            if job_id in _copy_jobs:
+                _copy_jobs[job_id]["progress"] = line
     try:
         if src_paths:
-            res = await async_copy_many(src, dst, src_paths, dst_path)
+            res = await async_copy_many(src, dst, src_paths, dst_path, on_progress)
             db.audit(src["id"], src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
         else:
-            res = await async_copy(src, dst, src_path, dst_path)
+            res = await async_copy(src, dst, src_path, dst_path, on_progress)
             db.audit(src["id"], src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
         with _copy_jobs_lock:
             _copy_jobs[job_id].update({"status": "done", "result": res, "finished_at": int(time.time())})
@@ -675,7 +957,7 @@ async def api_copy(request):
             "id": job_id, "status": "queued", "src": src.get("name"), "dst": dst.get("name"),
             "src_path": src_path, "dst_path": dst_path, "items": len(src_paths) or 1,
             "created_at": int(time.time()), "started_at": None, "finished_at": None,
-            "error": "", "result": None,
+            "error": "", "result": None, "progress": "",
         }
     asyncio.create_task(_run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key))
     return web.json_response({"ok": True, "job_id": job_id, "status": "queued", "background": True})
