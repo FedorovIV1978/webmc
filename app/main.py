@@ -1549,7 +1549,8 @@ async def api_telegram_ack(request):
         return web.json_response({"error": "bot cert not bound"}, status=403)
     data = await request.json()
     return web.json_response(tg.ack(binding["chat_id"], str(data.get("nonce") or ""),
-                                    str(data.get("message_id") or "")))
+                                    str(data.get("message_id") or ""),
+                                    int(data.get("id") or 0)))
 
 
 async def _execute_approval(row):

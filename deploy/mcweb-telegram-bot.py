@@ -172,8 +172,8 @@ def poll_outbox():
         try:
             sent = tg_send(item["chat_id"], item["message"], item.get("keyboard") or None,
                            message_id=item.get("telegram_message_id") or None)
-            mid = str((sent.get("result") or {}).get("message_id") or "")
-            mcweb("ack", {"nonce": item.get("nonce", ""), "message_id": mid})
+            mid = str((sent.get("result") or {}).get("message_id") or item.get("telegram_message_id") or "")
+            mcweb("ack", {"nonce": item.get("nonce", ""), "message_id": mid, "id": item.get("id")})
             log(f"sent {item['kind']} id={item['id']} msg={mid}")
         except Exception as e:
             log(f"send failed id={item['id']}: {e}")

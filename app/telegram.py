@@ -239,12 +239,24 @@ def pending(chat_id, limit=20):
     return out
 
 
-def ack(chat_id, nonce, message_id=""):
+def ack(chat_id, nonce, message_id="", item_id=0):
     conn = db.get_conn()
-    conn.execute("""UPDATE telegram_outbox
-        SET status='delivered', telegram_message_id=COALESCE(NULLIF(?,''),telegram_message_id)
-        WHERE chat_id=? AND (nonce=? OR (?='' AND kind='info' AND status='pending'))""",
-        (str(message_id or ""), chat_id, nonce or "", nonce or ""))
+    # info messages are one-shot; approvals stay 'delivered' until callback/expiry
+    if nonce:
+        conn.execute("""UPDATE telegram_outbox
+            SET status='delivered', telegram_message_id=COALESCE(NULLIF(?,''),telegram_message_id)
+            WHERE chat_id=? AND nonce=?""",
+            (str(message_id or ""), chat_id, nonce))
+    elif item_id:
+        conn.execute("""UPDATE telegram_outbox
+            SET status='sent', telegram_message_id=COALESCE(NULLIF(?,''),telegram_message_id)
+            WHERE chat_id=? AND id=? AND kind='info'""",
+            (str(message_id or ""), chat_id, int(item_id)))
+    else:
+        conn.execute("""UPDATE telegram_outbox
+            SET status='sent', telegram_message_id=COALESCE(NULLIF(?,''),telegram_message_id)
+            WHERE chat_id=? AND kind='info' AND status='pending'""",
+            (str(message_id or ""), chat_id))
     conn.commit()
     conn.close()
     return {"ok": True}
