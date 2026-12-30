@@ -16,6 +16,7 @@ import db
 import agents
 import audit
 import feeds
+import remediate
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -1014,6 +1015,113 @@ async def api_audit_feeds_refresh(request):
     return web.json_response({"ok": True, "updated": res, "feeds": feeds.cache_status()})
 
 
+# --- whitelist-gated remediation (apt preflight / rollback / manual confirmation) ---
+
+async def api_remediation_whitelist(request):
+    if request.method == "GET":
+        return web.json_response({"whitelist": remediate.get_whitelist(),
+                                  "protected": list(remediate.PROTECTED_PREFIXES)})
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    pkg = str(data.get("pkg") or "").strip()
+    add = bool(data.get("add", True))
+    try:
+        remediate.set_whitelist(pkg, add=add, note=str(data.get("note") or ""))
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    db.audit(0, "remediation", f"whitelist:{'add' if add else 'remove'}", pkg, cert_identity(request))
+    return web.json_response({"whitelist": remediate.get_whitelist()})
+
+
+async def api_remediation_plan(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    server = db.get_server(sid)
+    if not server:
+        return web.json_response({"error": "server not found"}, status=404)
+    run, findings = remediate.get_latest_report(sid)
+    if not run:
+        return web.json_response({"error": "сначала проведите аудит этого сервера"}, status=400)
+    plan = remediate.build_plan(server, findings, run["sections"],
+                                selected_cves=data.get("cves") or None)
+    return web.json_response({"plan": plan, "run_id": run["id"]})
+
+
+async def api_remediation_jobs(request):
+    sid = request.query.get("server_id")
+    conn = db.get_conn()
+    try:
+        if sid:
+            rows = conn.execute("SELECT * FROM remediation_jobs WHERE server_id=? ORDER BY id DESC LIMIT 30",
+                                (int(sid),)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM remediation_jobs ORDER BY id DESC LIMIT 50").fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        for k in ("packages_json", "preflight_json", "rollback_json"):
+            try:
+                d[k.replace("_json", "")] = json.loads(d.pop(k) or "{}")
+            except Exception:
+                d.pop(k, None)
+        out.append(d)
+    return web.json_response({"jobs": out})
+
+
+async def api_remediation_apply(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = int(data.get("server_id") or 0)
+    mode = str(data.get("mode") or "auto_whitelist")
+    if mode not in ("auto_whitelist", "manual"):
+        return web.json_response({"error": "неизвестный режим"}, status=400)
+    server = db.get_server(sid)
+    if not server:
+        return web.json_response({"error": "server not found"}, status=404)
+    run, findings = remediate.get_latest_report(sid)
+    if not run:
+        return web.json_response({"error": "сначала проведите аудит этого сервера"}, status=400)
+    plan = remediate.build_plan(server, findings, run["sections"],
+                                selected_cves=data.get("cves") or None)
+    if not plan.get("ok"):
+        return web.json_response(plan, status=400)
+    cert_key = cert_identity(request)
+    res = await asyncio.to_thread(
+        remediate.apply_remediation, server, plan, mode, ssh_exec,
+        bool(data.get("confirm", False)), str(data.get("command_hash") or ""),
+        data.get("packages") or None)
+    conn = db.get_conn()
+    try:
+        cur = conn.execute("""INSERT INTO remediation_jobs
+            (ts,server_id,server_name,mode,status,packages_json,preflight_json,rollback_json,output,cert_key)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (int(time.time()), sid, server["name"], mode, res.get("status", "failed"),
+             json.dumps(res.get("packages") or {}, ensure_ascii=False),
+             json.dumps(res.get("preflight") or {}, ensure_ascii=False),
+             json.dumps({"rollback_command": res.get("rollback_command", ""),
+                         "rolled_back": res.get("rolled_back", False)}, ensure_ascii=False),
+             res.get("output", ""), cert_key))
+        job_id = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    db.audit(sid, server["name"], f"remediate:{mode}",
+             f"{res.get('status')} ({len(res.get('packages') or {})} pkg): " +
+             ", ".join((res.get("packages") or {}).keys()), cert_key)
+    res["job_id"] = job_id
+    status_code = 200 if res.get("ok") or res.get("status") == "rolled_back" else 400
+    return web.json_response(res, status=status_code)
+
+
 async def api_audit_report(request):
     rid = int(request.match_info["id"])
     run = db.get_audit_run(rid)
@@ -1175,6 +1283,8 @@ async def security_headers(request, handler):
 
 def make_app():
     db.init_db()
+    remediate.init_remediation_tables()
+    remediate.seed_whitelist()
     seed_default_servers()
     app = web.Application(middlewares=[security_headers])
     app.router.add_get("/", index)
@@ -1201,6 +1311,12 @@ def make_app():
     app.router.add_get("/api/audit/feeds", api_audit_feeds)
     app.router.add_post("/api/audit/feeds/refresh", api_audit_feeds_refresh)
     app.router.add_get("/api/audit/report/{id}", api_audit_report)
+    app.router.add_get("/api/remediation/whitelist", api_remediation_whitelist)
+    app.router.add_post("/api/remediation/whitelist", api_remediation_whitelist)
+    app.router.add_delete("/api/remediation/whitelist", api_remediation_whitelist)
+    app.router.add_post("/api/remediation/plan", api_remediation_plan)
+    app.router.add_post("/api/remediation/apply", api_remediation_apply)
+    app.router.add_get("/api/remediation/jobs", api_remediation_jobs)
     app.router.add_get("/api/session", api_session_get)
     app.router.add_put("/api/session", api_session_put)
     app.router.add_get("/api/sessions", api_sessions_list)

@@ -1365,6 +1365,153 @@
     loadAuditHistory();
   }
 
+  // ---------- Whitelist-gated remediation ----------
+  let remPlan = null;
+  let remMode = 'auto_whitelist';
+
+  function remSelectedMode() {
+    const el = document.querySelector('input[name="remMode"]:checked');
+    return el ? el.value : 'auto_whitelist';
+  }
+
+  async function openRemediation() {
+    $("remediationOverlay").classList.remove('hidden');
+    $("remStatus").textContent = '';
+    await loadRemPlan();
+  }
+
+  async function loadRemPlan() {
+    const sid = Number($("auditServer")?.value || 0);
+    if (!sid) { $("remBody").innerHTML = '<div class="muted">Выберите сервер в аудите.</div>'; return; }
+    $("remBody").innerHTML = '<div class="muted">Расчёт плана исправления...</div>';
+    try {
+      const d = await api('/api/remediation/plan', {method:'POST', body: JSON.stringify({server_id: sid})});
+      remPlan = d.plan;
+      remMode = remSelectedMode();
+      $("remServer").textContent = `${d.plan.server_name} · аудит #${d.run_id} · ${esc(d.plan.meta?.distro||'')}`;
+      renderRemPlan();
+    } catch(e) {
+      remPlan = null;
+      $("remBody").innerHTML = `<div class="muted err">${esc(e.message)}</div>`;
+    }
+  }
+
+  function remPkgRows(items, kind) {
+    const list = Object.entries(items || {});
+    if (!list.length) return `<div class="muted">${kind==='auto' ? 'Нет пакетов из белого списка с доступным исправлением.' : 'Нет пакетов вне белого списка.'}</div>`;
+    return `<table class="table"><thead><tr><th>Пакет</th><th>Установлен</th><th>Исправление</th><th>Причина ограничения</th></tr></thead><tbody>` +
+      list.map(([p, v]) => `<tr>
+        <td><b>${esc(p)}</b></td>
+        <td class="mono muted">${esc(v.installed)}</td>
+        <td class="mono">${esc(v.fixed)}</td>
+        <td class="muted">${v.protected ? 'защищённый сервис — только вручную' : v.whitelisted ? 'белый список' : 'вне белого списка'}</td>
+      </tr>`).join('') + '</tbody></table>';
+  }
+
+  function renderRemPlan() {
+    const p = remPlan;
+    if (!p) return;
+    const isAuto = remMode === 'auto_whitelist';
+    const cmd = isAuto ? p.auto_command : p.manual_command;
+    const hash = isAuto ? p.auto_hash : p.manual_hash;
+    const items = isAuto ? p.auto : p.manual;
+    const count = Object.keys(items || {}).length;
+    $("remBody").innerHTML = `
+      <div class="rem-box">
+        <h3>Авто по белому списку (${Object.keys(p.auto||{}).length} пакет(ов))</h3>
+        ${remPkgRows(p.auto, 'auto')}
+      </div>
+      <div class="rem-box">
+        <h3>Требует ручного подтверждения (${Object.keys(p.manual||{}).length} пакет(ов))</h3>
+        ${remPkgRows(p.manual, 'manual')}
+      </div>
+      <div class="rem-box">
+        <h3>Команда для режима «${isAuto ? 'Авто по белому списку' : 'Ручное подтверждение'}»</h3>
+        ${cmd ? `<div class="rem-code">${esc(cmd)}</div>` : '<div class="muted">Нет изменений для применения.</div>'}
+        ${!isAuto && cmd ? `<label class="rem-warn"><input type="checkbox" id="remConfirm" /> Я подтверждаю выполнение именно этой команды (hash ${esc(hash)})</label>` : ''}
+        ${isAuto ? '<div class="rem-ok">Перед применением: проверка root/apt/dpkg-лок/диск + <code>apt-get -s</code>, сохранение версий и команды отката. При ошибке — автоматический откат.</div>' : ''}
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary" id="remApply" ${!cmd || count===0 ? 'disabled' : ''}>Применить (${count})</button>
+          <span class="muted" id="remResult"></span>
+        </div>
+      </div>`;
+    const btn = $("remApply");
+    if (btn) btn.addEventListener('click', applyRemediation);
+  }
+
+  async function applyRemediation() {
+    const sid = Number($("auditServer")?.value || 0);
+    const isAuto = remMode === 'auto_whitelist';
+    const confirm = !isAuto && !!$("remConfirm")?.checked;
+    if (!isAuto && !confirm) { alert('Подтвердите выполнение команды флажком'); return; }
+    $("remApply").disabled = true;
+    $("remResult").textContent = 'Preflight → применение → проверка версий...';
+    try {
+      const d = await api('/api/remediation/apply', {
+        method:'POST',
+        body: JSON.stringify({
+          server_id: sid, mode: remMode, confirm,
+          command_hash: isAuto ? (remPlan?.auto_hash||'') : (remPlan?.manual_hash||''),
+        })
+      });
+      const tag = d.status === 'applied' ? '<span class="rem-ok">Готово: пакеты обновлены</span>' :
+                  d.status === 'rolled_back' ? '<span class="rem-warn">Ошибка, выполнен откат</span>' :
+                  `<span class="rem-warn">${esc(d.status)}: ${esc(d.error||'')}</span>`;
+      $("remResult").innerHTML = tag;
+      $("remBody").insertAdjacentHTML('beforeend', `
+        <div class="rem-box">
+          <h3>Результат #${d.job_id||'?'} (${esc(d.status)})</h3>
+          <div class="muted">Команда: <span class="mono">${esc(d.apply_command||'—')}</span></div>
+          <div class="muted">Откат: <span class="mono">${esc(d.rollback_command||'—')}</span></div>
+          <pre class="rem-code" style="max-height:260px;overflow:auto">${esc(d.output||d.error||'')}</pre>
+        </div>`);
+      await loadRemPlan();
+      $("remBody").insertAdjacentHTML('beforeend', `<div class="rem-box">${tag}</div>`);
+    } catch(e) {
+      $("remResult").innerHTML = `<span class="rem-warn">${esc(e.message)}</span>`;
+    }
+  }
+
+  async function renderRemWhitelist() {
+    const box = $("remWhitelistBox");
+    box.classList.toggle('hidden');
+    if (box.classList.contains('hidden')) return;
+    const d = await api('/api/remediation/whitelist');
+    const wl = d.whitelist || [];
+    box.innerHTML = `<div class="muted" style="margin-bottom:6px">Только эти пакеты допускаются в режиме «Авто по белому списку». Защищённые сервисы (${esc((d.protected||[]).slice(0,5).join(', '))}…) всегда требуют ручного подтверждения.</div>
+      <div class="rem-pills">${wl.map(x => `<span class="rem-pill">${esc(x.pkg)} <button data-rem-rm="${esc(x.pkg)}" title="Убрать">✕</button></span>`).join('') || '<span class="muted">Список пуст</span>'}</div>
+      <div class="row" style="margin-top:8px">
+        <input class="input" id="remPkgInput" placeholder="имя пакета, напр. libxml2" style="max-width:260px" />
+        <button class="btn btn-xs primary" id="remPkgAdd">Добавить</button>
+      </div>`;
+    $("remPkgAdd").addEventListener('click', async () => {
+      const pkg = $("remPkgInput").value.trim();
+      if (!pkg) return;
+      try {
+        await api('/api/remediation/whitelist', {method:'POST', body: JSON.stringify({pkg, add:true})});
+        await renderRemWhitelist();
+        await loadRemPlan();
+      } catch(e) { alert(e.message); }
+    });
+    box.querySelectorAll('[data-rem-rm]').forEach(b => b.addEventListener('click', async () => {
+      try {
+        await api('/api/remediation/whitelist', {method:'DELETE', body: JSON.stringify({pkg:b.dataset.remRm, add:false})});
+        await renderRemWhitelist();
+        await loadRemPlan();
+      } catch(e) { alert(e.message); }
+    }));
+  }
+
+  async function renderRemJobs() {
+    const box = $("remJobsBox");
+    box.classList.toggle('hidden');
+    if (box.classList.contains('hidden')) return;
+    const sid = Number($("auditServer")?.value || 0);
+    const d = await api('/api/remediation/jobs?server_id=' + sid);
+    box.innerHTML = '<div class="muted" style="margin-bottom:6px">Последние операции исправления</div>' +
+      ((d.jobs||[]).map(j => `<div class="rem-code" style="margin:4px 0">#${j.id} ${new Date(j.ts*1000).toLocaleString()} · ${esc(j.mode)} · <b>${esc(j.status)}</b> · ${esc(Object.keys(j.packages||{}).join(', '))}</div>`).join('') || '<div class="muted">Операций пока нет</div>');
+  }
+
   // ---------- Certificate-bound session, idle lock, tmux sessions ----------
   let lastActiveSignal = 0;
   let lastLayoutJson = '';
@@ -1629,6 +1776,13 @@
     $("auditRun").addEventListener('click', runAudit);
     $("auditFeeds").addEventListener('click', toggleAuditFeeds);
     $("auditFeedsRefresh").addEventListener('click', refreshAuditFeeds);
+    $("auditRemediate").addEventListener('click', openRemediation);
+    $("remClose").addEventListener('click', () => $("remediationOverlay").classList.add('hidden'));
+    $("remPlan").addEventListener('click', loadRemPlan);
+    $("remWhitelistBtn").addEventListener('click', renderRemWhitelist);
+    $("remJobsBtn").addEventListener('click', renderRemJobs);
+    document.querySelectorAll('input[name="remMode"]').forEach(el =>
+      el.addEventListener('change', () => { remMode = el.value; renderRemPlan(); }));
     $("auditAccept").addEventListener('click', acceptAuditBaseline);
     $("auditServer").addEventListener('change', () => { auditReport = null; $("auditBody").innerHTML = 'Выберите сервер и нажмите «Провести аудит».'; loadAuditHistory(); });
 

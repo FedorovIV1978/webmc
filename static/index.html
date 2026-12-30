@@ -177,6 +177,7 @@
         </div>
         <div class="row">
           <button class="btn primary" id="auditRun">Провести аудит</button>
+          <button class="btn" id="auditRemediate" title="Исправление уязвимостей: авто по белому списку с preflight/откатом или ручное подтверждение">Исправить</button>
           <button class="btn" id="auditFeeds">Фиды</button>
           <button class="btn" id="auditAccept">Принять отпечатки</button>
           <button class="btn" id="auditClose">✕</button>
@@ -190,6 +191,33 @@
       </div>
       <div id="auditFeedsBox" class="audit-feeds hidden"></div>
       <div id="auditBody" class="audit-body">Выберите сервер и нажмите «Провести аудит».</div>
+    </div>
+  </div>
+
+  <!-- Remediation modal -->
+  <div id="remediationOverlay" class="overlay hidden">
+    <div class="modal audit-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Исправление уязвимостей</div>
+          <div class="modal-sub">Preflight + план отката перед любыми изменениями. Вне белого списка — только с ручным подтверждением.</div>
+        </div>
+        <div class="row">
+          <button class="btn" id="remPlan">Пересчитать план</button>
+          <button class="btn" id="remClose">✕</button>
+        </div>
+      </div>
+      <div class="audit-toolbar">
+        <span id="remServer" class="muted"></span>
+        <label><input type="radio" name="remMode" value="auto_whitelist" checked /> Авто по белому списку</label>
+        <label><input type="radio" name="remMode" value="manual" /> Ручное подтверждение</label>
+        <button class="btn btn-xs" id="remWhitelistBtn">Белый список</button>
+        <button class="btn btn-xs" id="remJobsBtn">История</button>
+        <span class="muted" id="remStatus"></span>
+      </div>
+      <div id="remWhitelistBox" class="audit-feeds hidden"></div>
+      <div id="remJobsBox" class="audit-feeds hidden"></div>
+      <div id="remBody" class="audit-body">Загрузка плана...</div>
     </div>
   </div>
 

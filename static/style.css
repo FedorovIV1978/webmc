@@ -240,6 +240,14 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .audit-feeds td, .audit-feeds th { padding:4px 8px; text-align:left; border-bottom:1px solid #1c2736; }
 .audit-feed-ok { color:#8ee6a8; }
 .audit-feed-err { color:#ff9b9b; }
+.rem-box { background:#111924; border:1px solid #223044; border-radius:6px; padding:10px 12px; margin-bottom:12px; }
+.rem-box h3 { margin:0 0 8px; font-size:13px; }
+.rem-code { background:#0b1016; border:1px solid #1d2836; border-radius:4px; padding:8px; font:12px monospace; white-space:pre-wrap; word-break:break-all; margin:6px 0; }
+.rem-warn { color:#ffb28a; font-size:12px; }
+.rem-ok { color:#8ee6a8; font-size:12px; }
+.rem-pills { display:flex; flex-wrap:wrap; gap:6px; }
+.rem-pill { display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border-radius:999px; font-size:11px; background:#182333; border:1px solid #2b3b52; }
+.rem-pill button { background:none; border:none; color:#ff9b9b; cursor:pointer; padding:0 2px; font-size:12px; }
 .audit-st { font-size:11px; padding:2px 7px; border-radius:999px; }
 .audit-st.unchanged { background:#14301f; color:#8ee6a8; }
 .audit-st.changed { background:#4a2616; color:#ffb28a; }
