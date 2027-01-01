@@ -2104,7 +2104,50 @@
     if (pane?.term) try { pane.term.focus(); } catch(e) {}
   }
 
+  function initCopyTrayDrag() {
+    const tray = $("copyTray");
+    const handles = [$("copyTrayDrag"), $("copyTrayGrip")];
+    let drag = null;
+    function pos(left, top) {
+      const r = tray.getBoundingClientRect();
+      const maxL = Math.max(0, window.innerWidth - r.width - 4);
+      const maxT = Math.max(0, window.innerHeight - r.height - 4);
+      left = Math.min(maxL, Math.max(4, left));
+      top = Math.min(maxT, Math.max(4, top));
+      tray.style.left = left + 'px';
+      tray.style.top = top + 'px';
+      tray.style.right = 'auto';
+      tray.style.bottom = 'auto';
+      localStorage.setItem('mcweb.copyTrayPos', JSON.stringify({left, top}));
+    }
+    try {
+      const saved = JSON.parse(localStorage.getItem('mcweb.copyTrayPos') || 'null');
+      if (saved && typeof saved.left === 'number') {
+        tray.style.left = saved.left + 'px'; tray.style.top = saved.top + 'px';
+        tray.style.right = 'auto'; tray.style.bottom = 'auto';
+      }
+    } catch(e) {}
+    handles.forEach(h => h.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      const r = tray.getBoundingClientRect();
+      drag = {dx: e.clientX - r.left, dy: e.clientY - r.top};
+      tray.classList.add('dragging');
+      h.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    }));
+    window.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      pos(e.clientX - drag.dx, e.clientY - drag.dy);
+    });
+    window.addEventListener('pointerup', () => { drag = null; tray.classList.remove('dragging'); });
+    window.addEventListener('resize', () => {
+      const r = tray.getBoundingClientRect();
+      if (r.width) pos(r.left, r.top);
+    });
+  }
+
   function bindUI() {
+    initCopyTrayDrag();
     $("prevScreenBtn").addEventListener('click', () => showScreen(state.screenIndex - 1));
     $("nextScreenBtn").addEventListener('click', () => showScreen(state.screenIndex + 1));
     $("addScreenBtn").addEventListener('click', () => makeScreen(2));

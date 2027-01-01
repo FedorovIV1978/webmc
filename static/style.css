@@ -281,12 +281,16 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .copy-job-row .st-cancelled { color:#f0c36a; }
 
 /* Visible copy tray (stays on top of console when a transfer is active) */
-.copy-tray { position:fixed; right:18px; bottom:16px; width:min(460px,90vw); background:#111b26; border:1px solid #3a5c80; border-radius:10px; box-shadow:0 8px 30px rgba(0,0,0,.55); z-index:900; overflow:hidden; }
-.copy-tray-bar { height:5px; background:#0a1017; }
+.copy-tray { position:fixed; left:18px; bottom:10px; width:min(520px,calc(100vw - 36px)); background:rgba(17,27,38,.96); border:1px solid #3a5c80; border-radius:10px; box-shadow:0 8px 30px rgba(0,0,0,.55); z-index:900; overflow:hidden; backdrop-filter: blur(4px); }
+.copy-tray.dragging { opacity:.92; box-shadow:0 10px 36px rgba(0,0,0,.7); }
+.copy-tray-bar { height:6px; background:#0a1017; cursor:grab; }
+.copy-tray-bar:active { cursor:grabbing; }
 .copy-tray-fill { height:100%; width:0%; background:linear-gradient(90deg,#2ecc71,#4da3ff); transition:width .25s ease; }
 .copy-tray-fill.err { background:linear-gradient(90deg,#ff6b6b,#ff9b6b); }
 .copy-tray-fill.done { background:#2ecc71; }
 .copy-tray-body { display:flex; align-items:center; gap:8px; padding:8px 10px; font-size:12px; }
+.copy-tray-grip { color:#7f93a8; cursor:grab; user-select:none; padding:2px 2px; font-size:14px; line-height:1; }
+.copy-tray-grip:active { cursor:grabbing; }
 .copy-tray-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .copy-tray-speed { color:var(--muted); white-space:nowrap; }
 

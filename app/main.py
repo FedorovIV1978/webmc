@@ -880,16 +880,18 @@ async def _run_relay_copy(src_server, dst_server, src_path, dst_path, src_paths=
 
 
 _RSYNC_PROGRESS_RE = re.compile(
-    r"([\d,]+)\s+(\d+)%\s+([\d.]+)\s*([KMGTP]?B)/s\s+(\d+:\d+(?::\d+)?)")
+    r"([\d][\d.,\s]*)\s+(\d+)%\s+([\d.,]+)\s*([KMGTP]?B)/s\s+(\d+:\d+(?::\d+)?)")
 
 
 def _parse_rsync_progress(line):
     m = _RSYNC_PROGRESS_RE.search(line or "")
     if not m:
         return None
-    done = int(m.group(1).replace(",", ""))
+    # rsync may use locale separators: "403.586.736" or "403,586,736"
+    raw_done = m.group(1).strip().replace(" ", "")
+    done = int(re.sub(r"[.,]", "", raw_done))
     pct = int(m.group(2))
-    speed = float(m.group(3)) * {"B": 1, "KB": 1024, "MB": 1024**2,
+    speed = float(m.group(3).replace(",", ".")) * {"B": 1, "KB": 1024, "MB": 1024**2,
                                  "GB": 1024**3, "TB": 1024**4}.get(m.group(4), 1)
     parts = [int(x) for x in m.group(5).split(":")]
     eta = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
@@ -1023,26 +1025,36 @@ async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=
     cmd = _ssh_cmd(src_server) + ["--", inner_rsync]
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    progress = {}
-    async def read_err():
-        assert proc.stderr
+    tail = {"out": "", "err": ""}
+
+    async def read_stream(stream, name):
+        if not stream:
+            return
+        buf = ""
         while True:
-            chunk = await proc.stderr.read(8192)
+            chunk = await stream.read(4096)
             if not chunk:
                 break
             txt = chunk.decode("utf-8", errors="replace")
-            if "%" in txt and progress_cb:
-                # rsync --info=progress2 emits carriage-return separated progress blocks
-                for part in txt.replace("\r", "\n").split("\n"):
-                    if "%" in part:
-                        progress["line"] = part.strip()
-                        try:
-                            info = _parse_rsync_progress(progress["line"]) or {}
-                            info["mode"] = "p2p-rsync"
-                            info["message"] = progress["line"]
-                            progress_cb(info)
-                        except Exception:
-                            pass
+            tail[name] = (tail[name] + txt)[-1200:]
+            buf += txt
+            # rsync --info=progress2 uses \r to update one line
+            parts = buf.replace("\r", "\n").split("\n")
+            buf = parts[-1]  # keep incomplete fragment
+            for part in parts[:-1]:
+                line = part.strip()
+                if not line:
+                    continue
+                if "%" in line and progress_cb:
+                    try:
+                        info = _parse_rsync_progress(line) or {}
+                        info["mode"] = "p2p-rsync"
+                        info["message"] = line
+                        info.setdefault("bytes_total", src_size)
+                        progress_cb(info)
+                    except Exception:
+                        pass
+
     async def watch_cancel():
         while proc.returncode is None:
             if cancel_event and cancel_event.is_set():
@@ -1050,18 +1062,19 @@ async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=
                 except Exception: pass
                 return
             await asyncio.sleep(1)
+
     watch_task = asyncio.create_task(watch_cancel())
-    err_task = asyncio.create_task(read_err())
-    out_task = asyncio.create_task(proc.stdout.read() if proc.stdout else asyncio.sleep(0, result=b""))
+    out_task = asyncio.create_task(read_stream(proc.stdout, "out"))
+    err_task = asyncio.create_task(read_stream(proc.stderr, "err"))
     await proc.wait()
     watch_task.cancel()
-    out = await out_task
+    await out_task
     await err_task
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("cancelled")
     if proc.returncode != 0:
-        tail = (out or b"").decode("utf-8", errors="replace")[-600:]
-        raise RuntimeError(f"P2P rsync failed (rc={proc.returncode}): {tail}")
+        msg = (tail["err"] or tail["out"]).strip()[-800:]
+        raise RuntimeError(f"P2P rsync failed (rc={proc.returncode}): {msg}")
     return {"ok": True, "copied_count": 1, "target": target,
             "mode": "p2p-rsync", "is_dir": is_dir}
 
