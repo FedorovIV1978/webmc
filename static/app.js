@@ -1197,6 +1197,75 @@
     openCopy();
   }
 
+  // ---------- Certs (Day 2) ----------
+  async function openCerts(){ $("certsOverlay").classList.remove('hidden'); await loadCerts(); }
+  function closeCerts(){ $("certsOverlay").classList.add('hidden'); $("certIssued").style.display='none'; focusActiveTerm(); }
+  function fmtTs(ts){ if(!ts) return '—'; const d=new Date(Number(ts)*1000); return d.toLocaleString('ru-RU'); }
+  function certTtlLabel(kind){
+    if(kind==='trusted'){ $("certTtlVal").value = $("certTtlVal").value||90; $("certTtlUnit").value='days'; }
+    else if(kind==='guest'){ if($("certTtlUnit").value==='days' && Number($("certTtlVal").value)>1){ $("certTtlVal").value=60; $("certTtlUnit").value='minutes'; } }
+    else if(kind==='rescue'){ $("certTtlVal").value=365; $("certTtlUnit").value='days'; }
+  }
+  async function loadCerts(){
+    try{
+      const r = await api('/api/certs');
+      const rows = (r.certs||[]).map(c=>{
+        const st = c.status==='active' ? '<span class="st-done">active</span>' : (c.status==='revoked'?'<span class="st-error">revoked</span>':'<span class="muted">expired</span>');
+        const exp = c.not_after ? fmtTs(c.not_after) : '—';
+        const left = c.not_after ? Math.max(0, Math.floor((c.not_after*1000-Date.now())/1000)) : 0;
+        const leftS = c.status==='active' && c.not_after ? (left>3600?Math.floor(left/3600)+'ч': left>60?Math.floor(left/60)+'м': left+'с') : '';
+        return `<tr>
+          <td><b>${escapeHtml(c.name||'')}</b> <span class="muted">${escapeHtml(c.kind||'')}</span></td>
+          <td class="muted" style="font-family:monospace;font-size:11px">${escapeHtml((c.serial||'').slice(0,16))}<div>${escapeHtml(c.cert_key||'')}</div></td>
+          <td class="muted">${exp}${leftS?`<div>осталось ${leftS}</div>`:''}</td>
+          <td>${st}${c.revoke_reason?`<div class="muted">${escapeHtml(c.revoke_reason)}</div>`:''}</td>
+          <td style="white-space:nowrap">
+            ${c.status==='active'?`<button class="btn" data-cert-reissue="${c.id}">Перевыпустить</button>
+            <button class="btn danger" data-cert-revoke="${c.id}">Отозвать</button>`:''}
+            <a class="btn" href="/api/certs/${c.id}/p12">p12</a>
+          </td>
+        </tr>`;
+      }).join('');
+      $("certsBody").innerHTML = rows || '<tr><td colspan="5" class="muted">Сертификатов ещё нет</td></tr>';
+      $("certsBody").querySelectorAll('[data-cert-revoke]').forEach(btn=>btn.addEventListener('click', async ()=>{
+        if(!confirm('Отозвать сертификат? Сессии с ним закроются.')) return;
+        try{ await api('/api/certs/'+btn.dataset.certRevoke+'/revoke',{method:'POST', body: JSON.stringify({reason:'manual'})}); $("certMsg").textContent='Отозвано'; await loadCerts(); }
+        catch(e){ $("certMsg").textContent='Ошибка: '+(e.data?.error||e.message); }
+      }));
+      $("certsBody").querySelectorAll('[data-cert-reissue]').forEach(btn=>btn.addEventListener('click', async ()=>{
+        if(!confirm('Перевыпустить? Старый сертификат будет отозван (CRL+reload), новый нужно установить.')) return;
+        try{
+          const r = await api('/api/certs/'+btn.dataset.certReissue+'/reissue',{method:'POST'});
+          showIssued(r.cert);
+          $("certMsg").textContent='Перевыпущено (старый отозван)';
+          await loadCerts();
+        }catch(e){ $("certMsg").textContent='Ошибка: '+(e.data?.error||e.message); }
+      }));
+    }catch(e){ $("certsBody").innerHTML = `<tr><td colspan="5" class="copy-err" style="display:block">Ошибка: ${escapeHtml(e.data?.error||e.message)}</td></tr>`; }
+  }
+  function showIssued(cert){
+    if(!cert) return;
+    $("certIssued").style.display='block';
+    $("certIssuedPass").value = cert.p12_password || '(пароль не возвращён)';
+    $("certIssuedMeta").textContent = `${cert.name} (${cert.kind}) serial=${cert.serial||''} до ${fmtTs(cert.not_after)} cert_key=${cert.cert_key||''}`;
+    $("certIssuedDownload").href = '/api/certs/' + cert.id + '/p12';
+    $("certIssuedDownload").download = (cert.name||'cert') + '.p12';
+  }
+  async function issueCert(){
+    $("certMsg").textContent='Выпускаю...';
+    try{
+      const r = await api('/api/certs/issue',{method:'POST', body: JSON.stringify({
+        name: $("certName").value.trim(),
+        kind: $("certKind").value,
+        ttl_value: Number($("certTtlVal").value||0),
+        ttl_unit: $("certTtlUnit").value,
+      })});
+      showIssued(r.cert);
+      $("certMsg").textContent='Сертификат выпущен';
+      await loadCerts();
+    }catch(e){ $("certMsg").textContent='Ошибка: '+(e.data?.error||e.message); }
+  }
+
   // ---------- WireGuard clients ----------
   let wgData = null;
   let wgSettingsTouched = false;
@@ -1949,7 +2018,7 @@
       try { p.term?.reset(); } catch(e) {}
       try { p.term?.clear(); } catch(e) {}
     });
-    ["paletteOverlay","serversOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","certsOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
       const el = $(id); if (el) el.classList.add('hidden');
     });
     if (document.activeElement?.blur) document.activeElement.blur();
@@ -2090,6 +2159,13 @@
     ['keydown','mousedown','wheel','touchstart'].forEach(ev =>
       document.addEventListener(ev, noteActivity, {passive:true, capture:true}));
 
+    $("btnCerts").addEventListener('click', openCerts);
+    $("certsClose").addEventListener('click', closeCerts);
+    $("certsRefresh").addEventListener('click', loadCerts);
+    $("certIssue").addEventListener('click', issueCert);
+    $("certKind").addEventListener('change', () => certTtlLabel($("certKind").value));
+    $("certIssuedHide").addEventListener('click', () => { $("certIssued").style.display='none'; $("certIssuedPass").value=''; });
+    $("certIssuedCopy").addEventListener('click', async () => { try{ await navigator.clipboard.writeText($("certIssuedPass").value); $("certMsg").textContent='Пароль скопирован'; } catch(e){ $("certIssuedPass").select(); document.execCommand('copy'); $("certMsg").textContent='Пароль скопирован'; } });
     $("btnWG").addEventListener('click', openWG);
     $("wgClose").addEventListener('click', closeWG);
     $("wgRefresh").addEventListener('click', loadWG);
@@ -2194,7 +2270,8 @@
       }
       // Escape closes side/copy/servers when open
       if (e.key === 'Escape') {
-        if (!$("wgOverlay").classList.contains('hidden')) { closeWG(); e.preventDefault(); }
+        if (!$("certsOverlay").classList.contains('hidden')) { closeCerts(); e.preventDefault(); }
+        else if (!$("wgOverlay").classList.contains('hidden')) { closeWG(); e.preventDefault(); }
         else if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }
         else if (!$("serversOverlay").classList.contains('hidden')) { closeServers(); e.preventDefault(); }

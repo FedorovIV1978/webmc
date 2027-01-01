@@ -37,6 +37,7 @@
           <option value="3600">тишина 60 мин</option>
         </select>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
+        <button class="btn" id="btnCerts" title="Сертификаты mTLS (выпуск/перевыпуск/отзыв)">Серты</button>
         <button class="btn" id="btnWG" title="Клиенты WireGuard (WG-адреса для машин за NAT)">WG</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
       </div>
@@ -125,6 +126,65 @@
           </div>
           <div id="srvMsg" class="muted"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Certs modal -->
+  <div id="certsOverlay" class="overlay hidden">
+    <div class="modal wg-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Сертификаты mTLS</div>
+          <div class="modal-sub" id="certsSub">trusted 90д · guest 1мин–24ч · отзыв = CRL+reload</div>
+        </div>
+        <div class="row">
+          <button class="btn" id="certsRefresh">Обновить</button>
+          <button class="btn" id="certsClose">✕</button>
+        </div>
+      </div>
+      <div class="side-body">
+        <div class="wg-add">
+          <div class="form-title">Выпустить сертификат</div>
+          <div class="row2">
+            <label>Имя<input id="certName" class="input" placeholder="operator-phone" /></label>
+            <label>Тип
+              <select id="certKind" class="input">
+                <option value="trusted">trusted (90 дней)</option>
+                <option value="guest">guest (1 мин…24 ч)</option>
+                <option value="rescue">rescue (365 дней)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row2">
+            <label>Срок (значение)<input id="certTtlVal" class="input" type="number" value="90" min="1" /></label>
+            <label>Единица
+              <select id="certTtlUnit" class="input">
+                <option value="days">дней</option>
+                <option value="hours">часов</option>
+                <option value="minutes">минут</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="certIssue">Выпустить</button>
+            <span id="certMsg" class="muted"></span>
+          </div>
+        </div>
+        <div id="certIssued" class="wg-generated" style="display:none">
+          <div class="form-title">Сертификат выпущен — пароль p12 показывается один раз</div>
+          <div id="certIssuedMeta" class="muted" style="margin-bottom:8px"></div>
+          <label>Пароль p12<input id="certIssuedPass" class="input" readonly /></label>
+          <div class="form-actions">
+            <a id="certIssuedDownload" class="btn primary" href="#" download>Скачать p12</a>
+            <button class="btn" id="certIssuedCopy">Скопировать пароль</button>
+            <button class="btn" id="certIssuedHide">Скрыть</button>
+          </div>
+        </div>
+        <table class="table">
+          <thead><tr><th>Имя / тип</th><th>Serial / cert_key</th><th>Срок</th><th>Статус</th><th></th></tr></thead>
+          <tbody id="certsBody"></tbody>
+        </table>
       </div>
     </div>
   </div>

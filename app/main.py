@@ -21,6 +21,7 @@ import feeds
 import remediate
 import telegram as tg
 import wg
+import certs
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -31,6 +32,51 @@ PORT = int(os.environ.get("MCWEB_PORT", "8088"))
 # nginx sets X-Client-I-DN / X-Client-Serial / X-Client-DN on both HTTP and WS.
 # Serial + issuer is stable for a cert and changes on reissue (unlike CN alone).
 
+ACTIVE_WS_BY_CERT = {}  # cert_key -> {id(ws): ws}
+ACTIVE_WS_BY_SERIAL = {}  # serial -> {id(ws): ws}
+_ACTIVE_WS_LOCK = threading.Lock()
+
+
+def _ws_track(cert_key, serial, ws):
+    with _ACTIVE_WS_LOCK:
+        ACTIVE_WS_BY_CERT.setdefault(cert_key or "local", {})[id(ws)] = ws
+        if serial:
+            ACTIVE_WS_BY_SERIAL.setdefault(serial.upper(), {})[id(ws)] = ws
+
+
+def _ws_untrack(cert_key, serial, ws):
+    with _ACTIVE_WS_LOCK:
+        for bucket, key in ((ACTIVE_WS_BY_CERT, cert_key or "local"), (ACTIVE_WS_BY_SERIAL, (serial or "").upper())):
+            if not key:
+                continue
+            m = bucket.get(key)
+            if not m:
+                continue
+            m.pop(id(ws), None)
+            if not m:
+                bucket.pop(key, None)
+
+
+async def _ws_close_for(cert_key="", serial="", reason="revoked"):
+    targets = []
+    with _ACTIVE_WS_LOCK:
+        if cert_key:
+            targets.extend(list(ACTIVE_WS_BY_CERT.get(cert_key, {}).values()))
+        if serial:
+            targets.extend(list(ACTIVE_WS_BY_SERIAL.get(serial.upper(), {}).values()))
+    seen = set()
+    for ws in targets:
+        if id(ws) in seen:
+            continue
+        seen.add(id(ws))
+        try:
+            if not ws.closed:
+                await ws.send_json({"type": "error", "message": f"сертификат {reason}: сессия закрыта"})
+                await ws.close()
+        except Exception:
+            pass
+
+
 def cert_identity(request):
     issuer = request.headers.get("X-Client-I-DN", "")
     serial = request.headers.get("X-Client-Serial", "")
@@ -39,6 +85,10 @@ def cert_identity(request):
         raw = (issuer or dn) + "|" + serial
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return "local"
+
+
+def cert_serial(request):
+    return (request.headers.get("X-Client-Serial", "") or "").upper()
 
 
 def clean_profile(value):
@@ -154,6 +204,8 @@ async def ws_term(request):
     await ws.prepare(request)
 
     cert_key = cert_identity(request)
+    serial = cert_serial(request)
+    _ws_track(cert_key, serial, ws)
     server_id = request.query.get("server_id")
     if not server_id:
         await ws.send_json({"type": "error", "message": "server_id required"})
@@ -312,6 +364,7 @@ async def ws_term(request):
             pass
     finally:
         idle_closed = True
+        _ws_untrack(cert_key, serial, ws)
         if wd_task:
             wd_task.cancel()
         stop.set()
@@ -1507,6 +1560,126 @@ async def api_wg_revoke(request):
     return web.json_response({"ok": True, **res})
 
 
+# --- cert lifecycle (Day 2 MVP) ---
+
+def _parse_ttl_seconds(data):
+    # accepts ttl_seconds or ttl_value+ttl_unit
+    if data.get("ttl_seconds") is not None:
+        return int(data.get("ttl_seconds"))
+    val = int(data.get("ttl_value") or 0)
+    unit = (data.get("ttl_unit") or "minutes").lower()
+    if unit.startswith("min"):
+        return val * 60
+    if unit.startswith("hour") or unit.startswith("h"):
+        return val * 3600
+    if unit.startswith("day") or unit.startswith("d"):
+        return val * 86400
+    return val
+
+
+async def api_certs_list(request):
+    status = request.query.get("status")
+    rows = await asyncio.to_thread(certs.list_certs, status)
+    return web.json_response({"certs": rows})
+
+
+async def api_certs_issue(request):
+    data = await request.json()
+    name = (data.get("name") or "").strip()[:64]
+    kind = (data.get("kind") or "guest").strip().lower()
+    if kind not in ("trusted", "guest", "rescue"):
+        return web.json_response({"error": "kind: trusted|guest|rescue"}, status=400)
+    if not name:
+        return web.json_response({"error": "name required"}, status=400)
+    try:
+        ttl = _parse_ttl_seconds(data)
+    except Exception:
+        return web.json_response({"error": "bad ttl"}, status=400)
+    if kind == "guest" and not (60 <= ttl <= 24 * 3600):
+        return web.json_response({"error": "guest TTL: 1 минута .. 24 часа"}, status=400)
+    if kind == "trusted" and not (3600 <= ttl <= 180 * 86400):
+        return web.json_response({"error": "trusted TTL: 1 час .. 180 дней"}, status=400)
+    if kind == "rescue" and not (86400 <= ttl <= 366 * 86400):
+        return web.json_response({"error": "rescue TTL: 1 .. 366 дней"}, status=400)
+    by = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(certs.issue_cert, name, kind, ttl, by, None)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    # don't leak p12 path internals more than needed; but keep for download endpoint
+    return web.json_response({"ok": True, "cert": res})
+
+
+async def api_certs_revoke(request):
+    cid = int(request.match_info["id"])
+    data = {}
+    try:
+        data = await request.json()
+    except Exception:
+        pass
+    reason = (data.get("reason") or "keyCompromise").strip()[:64]
+    by = cert_identity(request)
+    try:
+        row = await asyncio.to_thread(certs.revoke_cert, cid, reason, by, None)
+    except KeyError as e:
+        return web.json_response({"error": str(e)}, status=404)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    # close active ws for this cert
+    await _ws_close_for(cert_key=row.get("cert_key",""), serial=row.get("serial",""), reason="отозван")
+    return web.json_response({"ok": True, "cert": row})
+
+
+async def api_certs_reissue(request):
+    cid = int(request.match_info["id"])
+    by = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(certs.reissue_cert, cid, by)
+    except KeyError as e:
+        return web.json_response({"error": str(e)}, status=404)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    # close WS for old cert (revoke_cert inside reissue handled DB+CRL; close WS here too)
+    old = res.get("revoked_old") or {}
+    if isinstance(old, dict):
+        await _ws_close_for(cert_key=old.get("cert_key",""), serial=old.get("serial",""), reason="перевыпущен")
+    return web.json_response({"ok": True, "cert": res})
+
+
+async def api_certs_download(request):
+    cid = int(request.match_info["id"])
+    row = await asyncio.to_thread(certs.get_cert, cid)
+    if not row:
+        return web.json_response({"error": "not found"}, status=404)
+    p12 = row.get("p12_path") or ""
+    if not p12 or not os.path.exists(p12):
+        return web.json_response({"error": "p12 file not found"}, status=404)
+    return web.FileResponse(path=p12, headers={
+        "Content-Disposition": f'attachment; filename="{os.path.basename(p12)}"'
+    })
+
+
+async def _cert_expiry_watcher(app):
+    while True:
+        try:
+            expired = await asyncio.to_thread(certs.list_certs, "active")
+            now = int(time.time())
+            for row in expired:
+                na = int(row.get("not_after") or 0)
+                if na and na < now:
+                    await asyncio.to_thread(certs.mark_expired)
+                    db.audit(0, "ca", "ca:expired", f"{row.get('name','')} serial={row.get('serial','')}", "")
+                    await _ws_close_for(cert_key=row.get("cert_key",""), serial=row.get("serial",""), reason="истёк")
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            pass
+        await asyncio.sleep(15)
+
+
 # --- system actions: Linux (SSH) + Windows (agent) ---
 
 WIN_PREFIX = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
@@ -2333,8 +2506,23 @@ async def security_headers(request, handler):
     return resp
 
 
+async def _on_startup(app):
+    app["cert_expiry_task"] = asyncio.create_task(_cert_expiry_watcher(app))
+
+
+async def _on_cleanup(app):
+    t = app.get("cert_expiry_task")
+    if t:
+        t.cancel()
+        try:
+            await t
+        except Exception:
+            pass
+
+
 def make_app():
     db.init_db()
+    certs.init_tables()
     wg.import_existing()
     remediate.init_remediation_tables()
     remediate.seed_whitelist()
@@ -2362,6 +2550,11 @@ def make_app():
     app.router.add_put("/api/wg/settings", api_wg_settings)
     app.router.add_post("/api/wg/clients", api_wg_add)
     app.router.add_post("/api/wg/clients/{id}/revoke", api_wg_revoke)
+    app.router.add_get("/api/certs", api_certs_list)
+    app.router.add_post("/api/certs/issue", api_certs_issue)
+    app.router.add_post("/api/certs/{id}/revoke", api_certs_revoke)
+    app.router.add_post("/api/certs/{id}/reissue", api_certs_reissue)
+    app.router.add_get("/api/certs/{id}/p12", api_certs_download)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_get("/api/copy/jobs", api_copy_jobs)
     app.router.add_get("/api/copy/{id}", api_copy_job)
@@ -2392,6 +2585,8 @@ def make_app():
     app.router.add_get("/api/tmux", api_tmux_list)
     app.router.add_post("/api/tmux/kill", api_tmux_kill)
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
     return app
 
 
