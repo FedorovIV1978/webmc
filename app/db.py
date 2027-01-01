@@ -292,6 +292,13 @@ def list_copy_jobs(limit=40):
     conn.close()
     return [_copy_row_to_job(r) for r in rows]
 
+
+def delete_copy_job(job_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM copy_jobs WHERE id=?", (job_id,))
+    conn.commit()
+    conn.close()
+
 def norm_cmd(cmd: str) -> str:
     # normalize for dedupe: trim, collapse internal whitespace
     return " ".join(cmd.strip().split())

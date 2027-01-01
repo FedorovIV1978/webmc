@@ -1483,6 +1483,31 @@ async def api_copy_cancel(request):
     return web.json_response({"ok": True, "job_id": job_id, "status": "cancelling"})
 
 
+async def api_copy_delete(request):
+    job_id = request.match_info["id"]
+    j = _copy_job_snapshot(job_id)
+    if not j:
+        return web.json_response({"error": "not found"}, status=404)
+    if j.get("status") in ("running", "queued", "cancelling"):
+        return web.json_response({"error": "сначала остановите задачу"}, status=409)
+    db.delete_copy_job(job_id)
+    _copy_cancel.pop(job_id, None)
+    return web.json_response({"ok": True, "id": job_id})
+
+
+async def api_copy_clear(request):
+    keep = max(0, int(request.query.get("keep", "20")))
+    jobs = db.list_copy_jobs(limit=1000)
+    # jobs are ordered newest-first; keep the newest `keep` finished ones, delete older
+    finished = [j for j in jobs if j.get("status") not in ("running", "queued", "cancelling")]
+    removed = 0
+    for j in finished[keep:]:
+        db.delete_copy_job(j["id"])
+        _copy_cancel.pop(j["id"], None)
+        removed += 1
+    return web.json_response({"ok": True, "removed": removed})
+
+
 # --- WireGuard clients (console-managed NAT clients) ---
 
 async def api_wg_status(request):
@@ -2557,6 +2582,8 @@ def make_app():
     app.router.add_get("/api/certs/{id}/p12", api_certs_download)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_get("/api/copy/jobs", api_copy_jobs)
+    app.router.add_post("/api/copy/jobs/clear", api_copy_clear)
+    app.router.add_delete("/api/copy/{id}", api_copy_delete)
     app.router.add_get("/api/copy/{id}", api_copy_job)
     app.router.add_post("/api/copy/{id}/retry", api_copy_retry)
     app.router.add_post("/api/copy/{id}/cancel", api_copy_cancel)

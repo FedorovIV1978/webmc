@@ -1077,6 +1077,7 @@
           ${(j.status==='error'||j.status==='cancelled') ? `<button class="btn" data-copy-retry="${escapeAttr(j.id)}">Продолжить</button>` : ''}
           ${(j.status==='running'||j.status==='queued') ? `<button class="btn" data-copy-cancel="${escapeAttr(j.id)}">Стоп</button>` : ''}
           <button class="btn" data-copy-watch="${escapeAttr(j.id)}">Открыть</button>
+          ${!(j.status==='running'||j.status==='queued'||j.status==='cancelling') ? `<button class="btn icon-btn" data-copy-del="${escapeAttr(j.id)}" title="Удалить из истории">🗑</button>` : ''}
         </div>
       </div>`;
     }).join('');
@@ -1089,6 +1090,10 @@
       catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
     }));
     box.querySelectorAll('[data-copy-watch]').forEach(btn => btn.addEventListener('click', () => watchCopyJob(btn.dataset.copyWatch)));
+    box.querySelectorAll('[data-copy-del]').forEach(btn => btn.addEventListener('click', async () => {
+      try { await api('/api/copy/' + encodeURIComponent(btn.dataset.copyDel), {method:'DELETE'}); loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    }));
   }
 
   let trayDismissed = false;
@@ -2192,6 +2197,11 @@
     });
     $("wgCreateServer").addEventListener('change', (e) => {
       $("wgServerFields").style.display = e.target.checked ? '' : 'none';
+    });
+    $("copyJobsClear").addEventListener('click', async () => {
+      if (!confirm('Удалить старые завершённые записи из истории (оставить последние 20)?')) return;
+      try { const r = await api('/api/copy/jobs/clear?keep=20', {method:'POST'}); $("copyMsg").textContent = 'Удалено: ' + r.removed; loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
     });
     $("copyClose").addEventListener('click', closeCopy);
     $("copyRun").addEventListener('click', runCopy);
