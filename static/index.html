@@ -54,6 +54,16 @@
     <main id="viewport" class="viewport">
       <div id="screens" class="screens"></div>
     </main>
+    <div id="copyTray" class="copy-tray hidden">
+      <div class="copy-tray-bar"><div id="copyTrayFill" class="copy-tray-fill"></div></div>
+      <div class="copy-tray-body">
+        <span id="copyTrayText" class="copy-tray-text">Передача</span>
+        <span id="copyTraySpeed" class="copy-tray-speed"></span>
+        <button class="btn" id="copyTrayOpen">Открыть</button>
+        <button class="btn" id="copyTrayRetry" style="display:none">Продолжить</button>
+        <button class="btn" id="copyTrayClose">✕</button>
+      </div>
+    </div>
   </div>
 
   <!-- Command palette -->
@@ -144,8 +154,28 @@
       </div>
       <div class="form-actions">
         <button class="btn primary" id="copyRun">Копировать</button>
+        <button class="btn" id="copyRetry" style="display:none">Перепнуть / продолжить</button>
+        <button class="btn" id="copyCancel" style="display:none">Стоп</button>
         <button class="btn" id="copySwap">Поменять местами</button>
         <span id="copyMsg" class="muted"></span>
+      </div>
+      <div id="copyProgressWrap" class="copy-progress-wrap" style="display:none">
+        <div class="copy-progress-head">
+          <span id="copyProgressLabel">Передача</span>
+          <span id="copyProgressPct" class="muted"></span>
+        </div>
+        <div class="copy-progress-track"><div id="copyProgressBar" class="copy-progress-bar"></div></div>
+        <div class="copy-progress-stats">
+          <span id="copySpeed">Скорость: —</span>
+          <span id="copyEta">ETA: —</span>
+          <span id="copyBytes">0 / 0</span>
+          <span id="copyMode" class="muted"></span>
+        </div>
+        <div id="copyErr" class="copy-err"></div>
+      </div>
+      <div class="copy-jobs">
+        <div class="copy-jobs-head"><span>Последние передачи</span><button class="btn" id="copyJobsRefresh">Обновить</button></div>
+        <div id="copyJobsList" class="copy-jobs-list muted">Нет задач</div>
       </div>
     </div>
   </div>

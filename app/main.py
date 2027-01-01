@@ -7,6 +7,8 @@ import time
 import uuid
 import shlex
 import traceback
+import re
+from collections import deque
 from urllib.parse import parse_qs
 
 from aiohttp import web, WSMsgType
@@ -489,7 +491,7 @@ def _ssh_cmd(server):
             "-o", "ConnectTimeout=10", "-i", key, "-p", str(port), f"{user}@{host}"]
 
 
-async def _run_pipe_copy(src_server, dst_server, src_path, dst_path):
+async def _run_pipe_copy(src_server, dst_server, src_path, dst_path, progress_cb=None, cancel_event=None):
     """Stream copy via tar pipe over two SSH sessions (memory-safe, no Python buffering)."""
     if is_agent(src_server) or is_agent(dst_server):
         return None  # not applicable
@@ -539,15 +541,34 @@ async def _run_pipe_copy(src_server, dst_server, src_path, dst_path):
     proc_dst = await asyncio.create_subprocess_exec(
         *dst_cmd, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 
+    sent = 0
+    win = deque()
     async def pump():
+        nonlocal sent
         assert proc_src.stdout and proc_dst.stdin
         try:
             while True:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("cancelled")
                 chunk = await proc_src.stdout.read(1024 * 1024)
                 if not chunk:
                     break
                 proc_dst.stdin.write(chunk)
                 await proc_dst.stdin.drain()
+                sent += len(chunk)
+                now = time.monotonic()
+                win.append((now, len(chunk)))
+                while win and now - win[0][0] > 5:
+                    win.popleft()
+                bps = sum(x[1] for x in win) / max(0.2, now - win[0][0]) if win else 0
+                eta = int(max(0, size - sent) / bps) if bps > 0 and size else 0
+                if progress_cb:
+                    try:
+                        progress_cb({"bytes_done": min(sent, size) if size else sent,
+                                     "bytes_total": size, "speed_bps": bps,
+                                     "eta_sec": eta, "phase": "pipe", "mode": "ssh-pipe"})
+                    except Exception:
+                        pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -560,19 +581,267 @@ async def _run_pipe_copy(src_server, dst_server, src_path, dst_path):
     async def read_all(stream):
         return await stream.read() if stream else b''
 
+    async def watch_cancel():
+        while proc_src.returncode is None or proc_dst.returncode is None:
+            if cancel_event and cancel_event.is_set():
+                for p in (proc_src, proc_dst):
+                    try: p.kill()
+                    except Exception: pass
+                return
+            await asyncio.sleep(1)
     pump_task = asyncio.create_task(pump())
+    watch_task = asyncio.create_task(watch_cancel())
     src_err_task = asyncio.create_task(read_all(proc_src.stderr))
     dst_err_task = asyncio.create_task(read_all(proc_dst.stderr))
-    await proc_src.wait()
-    await pump_task
-    await proc_dst.wait()
+    try:
+        await proc_src.wait()
+        await pump_task
+        await proc_dst.wait()
+    except InterruptedError:
+        for p in (proc_src, proc_dst):
+            try: p.kill()
+            except Exception: pass
+        raise
+    watch_task.cancel()
     src_err = await src_err_task
     dst_err = await dst_err_task
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("cancelled")
     if proc_src.returncode != 0:
         raise RuntimeError(f"source stream failed (rc={proc_src.returncode}): {src_err.decode(errors='replace')[-500:]}")
     if proc_dst.returncode != 0:
         raise RuntimeError(f"dest stream failed (rc={proc_dst.returncode}): {dst_err.decode(errors='replace')[-500:]}")
     return {"ok": True, "copied_count": 1, "target": dst_path, "mode": "ssh-pipe", "is_dir": is_dir}
+
+
+# --- Resumable relay copy through mc-web (works for reverse tunnels like kseniya:2255) ---
+RELAY_CHUNK = 4 * 1024 * 1024
+RELAY_MAX_ATTEMPTS = 20
+
+
+def _sftp_listdir(sftp, path):
+    import stat as statmod
+    out = []
+    for a in sftp.listdir_attr(path):
+        out.append({"name": a.filename, "is_dir": statmod.S_ISDIR(a.st_mode), "size": int(a.st_size or 0)})
+    return out
+
+
+def _sftp_collect_dir_files(sftp, root, target, out):
+    for entry in _sftp_listdir(sftp, root):
+        name = entry.get("name")
+        if not name or name in ('.', '..'):
+            continue
+        sp = _joinpath(root, name)
+        dp = _joinpath(target, name)
+        if entry.get("is_dir"):
+            _sftp_collect_dir_files(sftp, sp, dp, out)
+        else:
+            out.append((sp, dp, int(entry.get("size") or 0)))
+
+
+def _sftp_is_dir(sftp, path):
+    import stat as statmod
+    try:
+        return statmod.S_ISDIR(sftp.stat(path).st_mode)
+    except Exception:
+        return False
+
+
+def _sftp_size(sftp, path):
+    try:
+        return int(sftp.stat(path).st_size)
+    except Exception:
+        return 0
+
+
+def _run_relay_copy_sync(src_server, dst_server, src_path, dst_path, src_paths=None,
+                         progress_cb=None, cancel_event=None):
+    """Chunked, auto-retrying, offset-resumable SFTP relay (sync; run in thread)."""
+    if is_agent(src_server) or is_agent(dst_server):
+        return None
+    src_path = _normpath(src_path)
+    dst_path = _normpath(dst_path)
+    src_paths = [_normpath(str(p)) for p in (src_paths or []) if str(p).strip()]
+    cancel = cancel_event or threading.Event()
+
+    src_client = make_ssh_client(src_server)
+    dst_client = make_ssh_client(dst_server)
+    src_sftp = src_client.open_sftp()
+    dst_sftp = dst_client.open_sftp()
+    try:
+        files = []
+        if src_paths:
+            dst_client.exec_command(f"mkdir -p {shlex.quote(dst_path)}")
+            for sp in src_paths:
+                if _sftp_is_dir(src_sftp, sp):
+                    _sftp_collect_dir_files(src_sftp, sp, _joinpath(dst_path, _basename(sp)), files)
+                else:
+                    files.append((sp, _joinpath(dst_path, _basename(sp)), _sftp_size(src_sftp, sp)))
+        else:
+            is_dir = _sftp_is_dir(src_sftp, src_path)
+            dst_is_dir = _sftp_is_dir(dst_sftp, dst_path)
+            target = _joinpath(dst_path, _basename(src_path)) if dst_is_dir else dst_path
+            if is_dir:
+                _sftp_collect_dir_files(src_sftp, src_path, target, files)
+            else:
+                files.append((src_path, target, _sftp_size(src_sftp, src_path)))
+
+        plan = []
+        for sp, dp, size in files:
+            parent = _parentpath(dp)
+            if parent:
+                dst_client.exec_command(f"mkdir -p {shlex.quote(parent)}")
+            exists = 0
+            try:
+                st = dst_sftp.stat(dp)
+                import stat as statmod
+                if statmod.S_ISDIR(st.st_mode):
+                    dp = _joinpath(dp, _basename(sp))
+                    exists = 0
+                else:
+                    exists = int(st.st_size or 0)
+            except Exception:
+                exists = 0
+            if exists > size:
+                try:
+                    dst_sftp.remove(dp)
+                except Exception:
+                    pass
+                exists = 0
+            plan.append([sp, dp, size, exists])
+
+        total = sum(item[2] for item in plan)
+        done_before = sum(item[3] for item in plan)
+        attempt_no = [0]
+        last_err = [""]
+
+        def emit(done, bps, eta, phase="relay", message=""):
+            if not progress_cb:
+                return
+            try:
+                progress_cb({"bytes_done": int(done), "bytes_total": int(total),
+                             "speed_bps": float(bps), "eta_sec": int(eta),
+                             "phase": phase, "mode": "sftp-resumable",
+                             "message": message or (f"попытка {attempt_no[0]}" if attempt_no[0] else "")})
+            except Exception:
+                pass
+
+        emit(done_before, 0, 0, phase="init", message=f"{len(plan)} файл(ов)")
+
+        for idx, (sp, dp, size, initial) in enumerate(plan):
+            base_done = sum(item[2] for item in plan[:idx])
+            error = None
+            for attempt in range(1, RELAY_MAX_ATTEMPTS + 1):
+                attempt_no[0] = attempt
+                if cancel.is_set():
+                    raise InterruptedError("cancelled")
+                try:
+                    try:
+                        cur = int(dst_sftp.stat(dp).st_size)
+                    except IOError:
+                        cur = 0
+                    if cur > size:
+                        try: dst_sftp.remove(dp)
+                        except Exception: pass
+                        cur = 0
+                    if cur == size:
+                        emit(base_done + size, 0, 0, phase="skip", message="уже передано")
+                        break
+                    win = deque()
+                    sent_this = 0
+                    with src_sftp.open(sp, "rb") as rf, dst_sftp.open(dp, "ab") as wf:
+                        if cur:
+                            rf.seek(cur)
+                        while True:
+                            if cancel.is_set():
+                                raise InterruptedError("cancelled")
+                            b = rf.read(RELAY_CHUNK)
+                            if not b:
+                                break
+                            wf.write(b)
+                            sent_this += len(b)
+                            now = time.monotonic()
+                            win.append((now, len(b)))
+                            while win and now - win[0][0] > 5:
+                                win.popleft()
+                            bps = (sum(x[1] for x in win) / max(0.2, now - win[0][0])) if win else 0
+                            done = base_done + cur + sent_this
+                            eta = int(max(0, total - done) / bps) if bps > 0 else 0
+                            emit(done, bps, eta)
+                    try:
+                        final = int(dst_sftp.stat(dp).st_size)
+                    except IOError:
+                        final = cur + sent_this
+                    if final < size:
+                        raise RuntimeError(f"недописано {size - final} байт")
+                    emit(base_done + size, 0, 0, phase="file-done",
+                         message=f"{idx + 1}/{len(plan)}: {_basename(sp)}")
+                    error = None
+                    break
+                except InterruptedError:
+                    raise
+                except Exception as e:
+                    error = e
+                    last_err[0] = str(e)
+                    if attempt >= RELAY_MAX_ATTEMPTS:
+                        break
+                    # reconnect on drop
+                    try: src_sftp.close()
+                    except Exception: pass
+                    try: src_client.close()
+                    except Exception: pass
+                    try: dst_sftp.close()
+                    except Exception: pass
+                    try: dst_client.close()
+                    except Exception: pass
+                    time.sleep(min(2 ** min(attempt - 1, 4), 15))
+                    src_client = make_ssh_client(src_server)
+                    dst_client = make_ssh_client(dst_server)
+                    src_sftp = src_client.open_sftp()
+                    dst_sftp = dst_client.open_sftp()
+                    emit(base_done + _sftp_size(dst_sftp, dp), 0, 0, phase="retry",
+                         message=f"переподключение {attempt}/{RELAY_MAX_ATTEMPTS}: {last_err[0][:120]}")
+            if error is not None:
+                raise RuntimeError(f"релей {src_server.get('name')} → {dst_server.get('name')}, "
+                                   f"файл {_basename(sp)} (попыток {RELAY_MAX_ATTEMPTS}): {last_err[0]}")
+
+        count = len(plan)
+        target = plan[-1][1] if plan else dst_path
+        if len(plan) > 1:
+            target = _parentpath(plan[0][1]) or dst_path
+        emit(total, 0, 0, phase="done", message="передача завершена")
+        return {"ok": True, "copied_count": count, "target": target,
+                "mode": "sftp-resumable", "bytes": total, "files": len(plan)}
+    finally:
+        for obj in (src_sftp, src_client, dst_sftp, dst_client):
+            try: obj.close()
+            except Exception: pass
+
+
+async def _run_relay_copy(src_server, dst_server, src_path, dst_path, src_paths=None,
+                          progress_cb=None, cancel_event=None):
+    return await asyncio.to_thread(_run_relay_copy_sync, src_server, dst_server,
+                                   src_path, dst_path, src_paths, progress_cb, cancel_event)
+
+
+_RSYNC_PROGRESS_RE = re.compile(
+    r"([\d,]+)\s+(\d+)%\s+([\d.]+)\s*([KMGTP]?B)/s\s+(\d+:\d+(?::\d+)?)")
+
+
+def _parse_rsync_progress(line):
+    m = _RSYNC_PROGRESS_RE.search(line or "")
+    if not m:
+        return None
+    done = int(m.group(1).replace(",", ""))
+    pct = int(m.group(2))
+    speed = float(m.group(3)) * {"B": 1, "KB": 1024, "MB": 1024**2,
+                                 "GB": 1024**3, "TB": 1024**4}.get(m.group(4), 1)
+    parts = [int(x) for x in m.group(5).split(":")]
+    eta = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
+    total = int(done / (pct / 100.0)) if pct > 0 else 0
+    return {"bytes_done": done, "bytes_total": total, "speed_bps": speed,
+            "eta_sec": eta, "phase": "rsync"}
 
 
 # --- P2P rsync between SSH hosts (direct host->host, resumable, zero Python buffering) ---
@@ -625,7 +894,7 @@ async def _p2p_probe(src_server, dst_server):
     return ok
 
 
-async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=None):
+async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=None, cancel_event=None):
     """Run rsync on src host, pushing directly to dst host over SSH."""
     dst_ep = _p2p_endpoint(dst_server)
     if not dst_ep:
@@ -638,8 +907,26 @@ async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=
     try:
         st = await src_iface.stat(src_path)
         is_dir = bool(st.get("is_dir"))
+        src_size = int(st.get("size") or 0)
     finally:
         await src_iface.close()
+    if is_dir:
+        src_size = 0
+        try:
+            du_proc = await asyncio.create_subprocess_exec(
+                *(_ssh_cmd(src_server) + ["--", "du -sb " + shlex.quote(src_path)]),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            du_out, _ = await du_proc.communicate()
+            src_size = int(du_out.split()[0])
+        except Exception:
+            pass
+    if progress_cb:
+        try:
+            progress_cb({"bytes_done": 0, "bytes_total": src_size, "speed_bps": 0,
+                         "eta_sec": 0, "phase": "rsync", "mode": "p2p-rsync",
+                         "message": "rsync старт"})
+        except Exception:
+            pass
 
     dst_iface = await make_file_iface(dst_server)
     try:
@@ -684,26 +971,38 @@ async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=
     async def read_err():
         assert proc.stderr
         while True:
-            line = await proc.stderr.readline()
-            if not line:
+            chunk = await proc.stderr.read(8192)
+            if not chunk:
                 break
-            txt = line.decode("utf-8", errors="replace").strip()
-            if not txt:
-                continue
+            txt = chunk.decode("utf-8", errors="replace")
             if "%" in txt and progress_cb:
                 # rsync --info=progress2 emits carriage-return separated progress blocks
                 for part in txt.replace("\r", "\n").split("\n"):
                     if "%" in part:
                         progress["line"] = part.strip()
                         try:
-                            progress_cb(progress["line"])
+                            info = _parse_rsync_progress(progress["line"]) or {}
+                            info["mode"] = "p2p-rsync"
+                            info["message"] = progress["line"]
+                            progress_cb(info)
                         except Exception:
                             pass
+    async def watch_cancel():
+        while proc.returncode is None:
+            if cancel_event and cancel_event.is_set():
+                try: proc.kill()
+                except Exception: pass
+                return
+            await asyncio.sleep(1)
+    watch_task = asyncio.create_task(watch_cancel())
     err_task = asyncio.create_task(read_err())
     out_task = asyncio.create_task(proc.stdout.read() if proc.stdout else asyncio.sleep(0, result=b""))
     await proc.wait()
+    watch_task.cancel()
     out = await out_task
     await err_task
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("cancelled")
     if proc.returncode != 0:
         tail = (out or b"").decode("utf-8", errors="replace")[-600:]
         raise RuntimeError(f"P2P rsync failed (rc={proc.returncode}): {tail}")
@@ -741,14 +1040,24 @@ async def api_fs_list(request):
         await iface.close()
 
 
-async def async_copy(src_server, dst_server, src_path, dst_path, progress_cb=None):
+async def async_copy(src_server, dst_server, src_path, dst_path, progress_cb=None, cancel_event=None):
     """Generic file/dir copy between SSH and agent-backed servers."""
     if not is_agent(src_server) and not is_agent(dst_server):
         if await _p2p_probe(src_server, dst_server):
-            return await _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb)
-        # SSH->SSH stream via pipe (no Python buffering / no SFTP whole-file read).
+            return await _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb, cancel_event)
+        # SSH->SSH resumable relay (works through tunnels, shows speed/ETA, retries drops)
         try:
-            res = await _run_pipe_copy(src_server, dst_server, src_path, dst_path)
+            res = await _run_relay_copy(src_server, dst_server, src_path, dst_path,
+                                        None, progress_cb, cancel_event)
+            if res:
+                return res
+        except InterruptedError:
+            raise
+        except Exception:
+            traceback.print_exc()
+        # Fallback: stream via pipe (no Python buffering / no SFTP whole-file read).
+        try:
+            res = await _run_pipe_copy(src_server, dst_server, src_path, dst_path, progress_cb, cancel_event)
             if res:
                 return res
         except Exception:
@@ -801,7 +1110,7 @@ async def async_copy(src_server, dst_server, src_path, dst_path, progress_cb=Non
         await dst.close()
 
 
-async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_cb=None):
+async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_cb=None, cancel_event=None):
     """Copy multiple source paths (files/dirs) into dst_path directory."""
     if not is_agent(src_server) and not is_agent(dst_server):
         if await _p2p_probe(src_server, dst_server):
@@ -815,13 +1124,19 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_
                 sp = _normpath(sp)
                 if not sp:
                     continue
-                res = await _run_p2p_copy(src_server, dst_server, sp, dst_path, progress_cb)
+                res = await _run_p2p_copy(src_server, dst_server, sp, dst_path, progress_cb, cancel_event)
                 copied.append(res.get("target", sp))
             return {"ok": True, "copied_count": len(copied), "target": dst_path,
                     "items": len(src_paths), "mode": "p2p-rsync"}
-        # Fast path for SSH->SSH: stream each item via tar/cat pipe.
         try:
-            # ensure dst exists
+            return await _run_relay_copy(src_server, dst_server, "", dst_path, src_paths,
+                                         progress_cb, cancel_event)
+        except InterruptedError:
+            raise
+        except Exception:
+            traceback.print_exc()
+        # Fallback: stream each item via tar/cat pipe.
+        try:
             dst_iface = await make_file_iface(dst_server)
             try:
                 await dst_iface.mkdir(dst_path)
@@ -832,7 +1147,7 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_
                 sp = _normpath(sp)
                 if not sp:
                     continue
-                res = await _run_pipe_copy(src_server, dst_server, sp, dst_path)
+                res = await _run_pipe_copy(src_server, dst_server, sp, dst_path, progress_cb, cancel_event)
                 copied.append(res.get("target", sp))
             return {"ok": True, "copied_count": len(copied), "target": dst_path, "items": len(src_paths), "mode": "ssh-pipe"}
         except Exception:
@@ -888,37 +1203,142 @@ async def async_copy_many(src_server, dst_server, src_paths, dst_path, progress_
         await dst.close()
 
 
-# --- copy jobs (big SSH transfers stream chunked; long copies run in background) ---
+# --- copy jobs (visible progress/speed/ETA, retry/resume) ---
 _copy_jobs = {}
 _copy_jobs_lock = threading.Lock()
+_copy_cancel = {}
+
+
+def _human_bytes(n):
+    n = float(n or 0)
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if abs(n) < 1024 or unit == "ТБ":
+            return f"{n:.1f} {unit}" if unit != "Б" else f"{int(n)} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} ТБ"
+
+
+def _fmt_eta(sec):
+    sec = int(sec or 0)
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}ч {m:02d}м"
+    if m:
+        return f"{m}м {s:02d}с"
+    return f"{s}с"
 
 
 def _copy_job_snapshot(job_id):
     with _copy_jobs_lock:
         j = _copy_jobs.get(job_id)
-        return dict(j) if j else None
-
-
-async def _run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key):
-    with _copy_jobs_lock:
-        j = _copy_jobs[job_id]; j["status"] = "running"; j["started_at"] = int(time.time())
-    def on_progress(line):
+        if j:
+            return dict(j)
+    j = db.get_copy_job(job_id)
+    if j:
         with _copy_jobs_lock:
-            if job_id in _copy_jobs:
-                _copy_jobs[job_id]["progress"] = line
+            _copy_jobs[job_id] = dict(j)
+    return j
+
+
+def _copy_job_update(job_id, **fields):
+    with _copy_jobs_lock:
+        j = _copy_jobs.setdefault(job_id, {"id": job_id})
+        j.update(fields)
+        snap = dict(j)
+    db.save_copy_job(snap)
+    return snap
+
+
+async def _run_copy_job(job_id):
+    j = _copy_job_snapshot(job_id)
+    if not j:
+        return
+    src = db.get_server(int(j["src_server_id"]))
+    dst = db.get_server(int(j["dst_server_id"]))
+    if not src or not dst:
+        _copy_job_update(job_id, status="error", error="сервер не найден",
+                         finished_at=int(time.time()), phase="error")
+        return
+    src_paths = j.get("src_paths") or []
+    src_path = j.get("src_path") or ""
+    dst_path = j.get("dst_path") or ""
+    cert_key = j.get("cert_key") or "local"
+    cancel = _copy_cancel.setdefault(job_id, threading.Event())
+    cancel.clear()
+    _copy_job_update(job_id, status="running", started_at=int(time.time()),
+                     finished_at=None, error="", phase="start",
+                     attempts=int(j.get("attempts") or 0) + 1)
+
+    last_save = [0.0]
+    def on_progress(info):
+        if isinstance(info, str):
+            info = {"message": info, "phase": "progress"}
+        info = dict(info or {})
+        msg = info.get("message") or info.get("progress") or ""
+        if not msg:
+            done = int(info.get("bytes_done") or 0)
+            total = int(info.get("bytes_total") or 0)
+            bps = float(info.get("speed_bps") or 0)
+            eta = int(info.get("eta_sec") or 0)
+            if total:
+                pct = min(100.0, done * 100.0 / max(1, total))
+                msg = f"{_human_bytes(done)} / {_human_bytes(total)} ({pct:.1f}%)"
+            elif done:
+                msg = _human_bytes(done)
+            if bps:
+                msg += f" · {_human_bytes(bps)}/с"
+            if eta:
+                msg += f" · ETA {_fmt_eta(eta)}"
+        patch = {
+            "progress": msg,
+            "phase": info.get("phase") or "copy",
+            "mode": info.get("mode") or (j.get("mode") or ""),
+            "bytes_done": int(info.get("bytes_done") or 0),
+            "bytes_total": int(info.get("bytes_total") or 0),
+            "speed_bps": float(info.get("speed_bps") or 0),
+            "eta_sec": int(info.get("eta_sec") or 0),
+        }
+        cur = _copy_job_snapshot(job_id) or {}
+        if not patch["bytes_total"] and cur.get("bytes_total"):
+            patch["bytes_total"] = cur["bytes_total"]
+        if not patch["bytes_done"] and cur.get("bytes_done") and patch["phase"] not in ("done",):
+            patch["bytes_done"] = cur["bytes_done"]
+        now = time.monotonic()
+        # throttle DB writes; always keep in-memory fresh
+        with _copy_jobs_lock:
+            jj = _copy_jobs.setdefault(job_id, {"id": job_id})
+            jj.update(patch)
+            snap = dict(jj)
+        if now - last_save[0] >= 1.0 or patch.get("phase") in ("done","file-done","error","retry","init","skip"):
+            last_save[0] = now
+            db.save_copy_job(snap)
+
     try:
         if src_paths:
-            res = await async_copy_many(src, dst, src_paths, dst_path, on_progress)
+            res = await async_copy_many(src, dst, src_paths, dst_path, on_progress, cancel)
             db.audit(src["id"], src.get("name"), "copy", f"{len(src_paths)} items -> {dst.get('name')}:{dst_path}", cert_key)
         else:
-            res = await async_copy(src, dst, src_path, dst_path, on_progress)
+            res = await async_copy(src, dst, src_path, dst_path, on_progress, cancel)
             db.audit(src["id"], src.get("name"), "copy", f"{src_path} -> {dst.get('name')}:{dst_path}", cert_key)
-        with _copy_jobs_lock:
-            _copy_jobs[job_id].update({"status": "done", "result": res, "finished_at": int(time.time())})
+        final_j = _copy_job_snapshot(job_id) or {}
+        bytes_done = (res or {}).get("bytes") or final_j.get("bytes_done") or 0
+        bytes_total = (res or {}).get("bytes") or final_j.get("bytes_total") or 0
+        if bytes_total and bytes_done < bytes_total:
+            bytes_done = bytes_total
+        _copy_job_update(job_id, status="done", result=res, finished_at=int(time.time()),
+                         phase="done", progress="Готово", error="",
+                         bytes_done=bytes_done, bytes_total=bytes_total,
+                         speed_bps=0, eta_sec=0, mode=(res or {}).get("mode") or "")
+    except InterruptedError:
+        _copy_job_update(job_id, status="cancelled", error="остановлено пользователем",
+                         finished_at=int(time.time()), phase="cancelled", speed_bps=0, eta_sec=0)
     except Exception as e:
         traceback.print_exc()
-        with _copy_jobs_lock:
-            _copy_jobs[job_id].update({"status": "error", "error": str(e), "finished_at": int(time.time())})
+        _copy_job_update(job_id, status="error", error=str(e),
+                         finished_at=int(time.time()), phase="error", speed_bps=0, eta_sec=0)
 
 
 async def api_copy(request):
@@ -938,7 +1358,7 @@ async def api_copy(request):
     if not src or not dst:
         return web.json_response({"error": "server not found"}, status=404)
     cert_key = cert_identity(request)
-    background = bool(data.get("background", False))
+    background = bool(data.get("background", True))
     if not background:
         try:
             if src_paths:
@@ -953,14 +1373,19 @@ async def api_copy(request):
             return web.json_response({"ok": False, "error": str(e)}, status=500)
 
     job_id = "cp_" + uuid.uuid4().hex[:12]
-    with _copy_jobs_lock:
-        _copy_jobs[job_id] = {
-            "id": job_id, "status": "queued", "src": src.get("name"), "dst": dst.get("name"),
-            "src_path": src_path, "dst_path": dst_path, "items": len(src_paths) or 1,
-            "created_at": int(time.time()), "started_at": None, "finished_at": None,
-            "error": "", "result": None, "progress": "",
-        }
-    asyncio.create_task(_run_copy_job(job_id, src, dst, src_path, dst_path, src_paths, cert_key))
+    job = {
+        "id": job_id, "status": "queued",
+        "src_server_id": src_id, "dst_server_id": dst_id,
+        "src_server_name": src.get("name"), "dst_server_name": dst.get("name"),
+        "src_path": src_path, "dst_path": dst_path, "src_paths": src_paths,
+        "cert_key": cert_key,
+        "bytes_total": 0, "bytes_done": 0, "speed_bps": 0, "eta_sec": 0,
+        "phase": "queued", "mode": "", "progress": "в очереди", "error": "",
+        "result": None, "attempts": 0,
+        "created_at": int(time.time()), "started_at": None, "updated_at": None, "finished_at": None,
+    }
+    _copy_job_update(job_id, **job)
+    asyncio.create_task(_run_copy_job(job_id))
     return web.json_response({"ok": True, "job_id": job_id, "status": "queued", "background": True})
 
 
@@ -970,6 +1395,36 @@ async def api_copy_job(request):
     if not j:
         return web.json_response({"error": "not found"}, status=404)
     return web.json_response(j)
+
+
+async def api_copy_jobs(request):
+    limit = int(request.query.get("limit", "40"))
+    return web.json_response({"jobs": db.list_copy_jobs(limit=limit)})
+
+
+async def api_copy_retry(request):
+    job_id = request.match_info["id"]
+    j = _copy_job_snapshot(job_id)
+    if not j:
+        return web.json_response({"error": "not found"}, status=404)
+    if j.get("status") in ("running", "queued"):
+        return web.json_response({"error": "уже выполняется"}, status=409)
+    _copy_job_update(job_id, status="queued", error="", finished_at=None,
+                     phase="queued", progress="перезапуск...", speed_bps=0, eta_sec=0)
+    asyncio.create_task(_run_copy_job(job_id))
+    return web.json_response({"ok": True, "job_id": job_id, "status": "queued"})
+
+
+async def api_copy_cancel(request):
+    job_id = request.match_info["id"]
+    j = _copy_job_snapshot(job_id)
+    if not j:
+        return web.json_response({"error": "not found"}, status=404)
+    ev = _copy_cancel.setdefault(job_id, threading.Event())
+    ev.set()
+    _copy_job_update(job_id, status="cancelling", phase="cancel",
+                     progress="останавливаю...", error="")
+    return web.json_response({"ok": True, "job_id": job_id, "status": "cancelling"})
 
 # --- system actions: Linux (SSH) + Windows (agent) ---
 
@@ -1822,7 +2277,10 @@ def make_app():
     app.router.add_put("/api/commands/{id}", api_command_update)
     app.router.add_get("/api/fs/list", api_fs_list)
     app.router.add_post("/api/copy", api_copy)
+    app.router.add_get("/api/copy/jobs", api_copy_jobs)
     app.router.add_get("/api/copy/{id}", api_copy_job)
+    app.router.add_post("/api/copy/{id}/retry", api_copy_retry)
+    app.router.add_post("/api/copy/{id}/cancel", api_copy_cancel)
     app.router.add_post("/api/audit/run", api_audit_run)
     app.router.add_post("/api/audit/accept", api_audit_accept)
     app.router.add_get("/api/audit/runs", api_audit_runs)

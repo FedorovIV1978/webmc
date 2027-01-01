@@ -205,8 +205,92 @@ def init_db():
     )""")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_runs_server ON audit_runs(server_id, ts DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_findings_run ON audit_findings(run_id)")
+    # --- resumable copy jobs (visible progress, speed, ETA, retry) ---
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS copy_jobs (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'queued',
+        src_server_id INTEGER NOT NULL,
+        dst_server_id INTEGER NOT NULL,
+        src_server_name TEXT DEFAULT '',
+        dst_server_name TEXT DEFAULT '',
+        src_path TEXT DEFAULT '',
+        dst_path TEXT DEFAULT '',
+        src_paths_json TEXT DEFAULT '[]',
+        cert_key TEXT DEFAULT '',
+        bytes_total INTEGER DEFAULT 0,
+        bytes_done INTEGER DEFAULT 0,
+        speed_bps REAL DEFAULT 0,
+        eta_sec INTEGER DEFAULT 0,
+        phase TEXT DEFAULT '',
+        mode TEXT DEFAULT '',
+        progress TEXT DEFAULT '',
+        error TEXT DEFAULT '',
+        result_json TEXT DEFAULT '',
+        attempts INTEGER DEFAULT 0,
+        created_at INTEGER,
+        started_at INTEGER,
+        updated_at INTEGER,
+        finished_at INTEGER
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_copy_jobs_created ON copy_jobs(created_at DESC)")
     conn.commit()
     conn.close()
+
+
+COPY_JOB_FIELDS = (
+    "id", "status", "src_server_id", "dst_server_id", "src_server_name",
+    "dst_server_name", "src_path", "dst_path", "src_paths_json", "cert_key",
+    "bytes_total", "bytes_done", "speed_bps", "eta_sec", "phase", "mode",
+    "progress", "error", "result_json", "attempts", "created_at", "started_at",
+    "updated_at", "finished_at",
+)
+
+
+def _copy_row_to_job(row):
+    if not row:
+        return None
+    job = dict(row)
+    try:
+        job["src_paths"] = json.loads(job.pop("src_paths_json") or "[]")
+    except Exception:
+        job["src_paths"] = []
+    try:
+        job["result"] = json.loads(job.pop("result_json") or "null")
+    except Exception:
+        job["result"] = None
+    return job
+
+
+def save_copy_job(job):
+    conn = get_conn()
+    data = dict(job)
+    data["src_paths_json"] = json.dumps(data.pop("src_paths", []) or [])
+    result = data.pop("result", None)
+    data["result_json"] = json.dumps(result) if result is not None else ""
+    data["updated_at"] = int(time.time())
+    cols = [c for c in COPY_JOB_FIELDS if c in data]
+    vals = [data[c] for c in cols]
+    sets = ", ".join(c + "=excluded." + c for c in cols if c not in ("id",))
+    conn.execute("INSERT INTO copy_jobs (" + ",".join(cols) + ") VALUES (" +
+                 ",".join("?" for _ in cols) + ") ON CONFLICT(id) DO UPDATE SET " + sets,
+                 vals)
+    conn.commit()
+    conn.close()
+
+
+def get_copy_job(job_id):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM copy_jobs WHERE id=?", (job_id,)).fetchone()
+    conn.close()
+    return _copy_row_to_job(row)
+
+
+def list_copy_jobs(limit=40):
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM copy_jobs ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()
+    conn.close()
+    return [_copy_row_to_job(r) for r in rows]
 
 def norm_cmd(cmd: str) -> str:
     # normalize for dedupe: trim, collapse internal whitespace

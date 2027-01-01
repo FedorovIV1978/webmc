@@ -260,3 +260,32 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .audit-hist-item:hover { border-color:var(--accent); }
 .muted.err { color:#ff9b9b; }
 @media (max-width: 900px) { .audit-cols { grid-template-columns: 1fr; } }
+
+/* Copy progress */
+.copy-progress-wrap { padding: 0 16px 14px; }
+.copy-progress-head { display:flex; justify-content:space-between; gap:10px; font-size:13px; margin-bottom:6px; }
+.copy-progress-track { width:100%; height:14px; background:#0a1118; border:1px solid #2a3a4d; border-radius:999px; overflow:hidden; }
+.copy-progress-bar { height:100%; width:0%; background:linear-gradient(90deg,#2ecc71,#4da3ff); transition:width .25s ease; }
+.copy-progress-bar.err { background:linear-gradient(90deg,#ff6b6b,#ff9b6b); }
+.copy-progress-bar.done { background:linear-gradient(90deg,#2ecc71,#7ee08a); }
+.copy-progress-stats { display:flex; gap:14px; flex-wrap:wrap; margin-top:8px; font-size:12px; color:var(--muted); }
+.copy-err { margin-top:8px; color:#ff9b9b; font-size:12px; white-space:pre-wrap; display:none; }
+.copy-jobs { padding: 0 16px 16px; border-top:1px solid #1f2b38; margin-top:4px; }
+.copy-jobs-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin:10px 0 8px; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; }
+.copy-jobs-list { max-height:180px; overflow:auto; font-size:12px; display:flex; flex-direction:column; gap:6px; }
+.copy-job-row { display:grid; grid-template-columns: 1fr auto; gap:8px; padding:8px 10px; background:#101720; border:1px solid #223042; border-radius:6px; }
+.copy-job-row .meta { color:var(--muted); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.copy-job-row .st-done { color:#7ee08a; }
+.copy-job-row .st-error { color:#ff9b9b; }
+.copy-job-row .st-running { color:#7dc2ff; }
+.copy-job-row .st-cancelled { color:#f0c36a; }
+
+/* Visible copy tray (stays on top of console when a transfer is active) */
+.copy-tray { position:fixed; right:18px; bottom:16px; width:min(460px,90vw); background:#111b26; border:1px solid #3a5c80; border-radius:10px; box-shadow:0 8px 30px rgba(0,0,0,.55); z-index:900; overflow:hidden; }
+.copy-tray-bar { height:5px; background:#0a1017; }
+.copy-tray-fill { height:100%; width:0%; background:linear-gradient(90deg,#2ecc71,#4da3ff); transition:width .25s ease; }
+.copy-tray-fill.err { background:linear-gradient(90deg,#ff6b6b,#ff9b6b); }
+.copy-tray-fill.done { background:#2ecc71; }
+.copy-tray-body { display:flex; align-items:center; gap:8px; padding:8px 10px; font-size:12px; }
+.copy-tray-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.copy-tray-speed { color:var(--muted); white-space:nowrap; }

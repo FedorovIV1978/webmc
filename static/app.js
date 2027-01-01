@@ -994,10 +994,163 @@
     }
 
     $("copyMsg").textContent = '';
+    $("copyErr").style.display = 'none';
+    $("copyProgressWrap").style.display = 'none';
+    $("copyRetry").style.display = 'none';
+    $("copyCancel").style.display = 'none';
     $("copyOverlay").classList.remove('hidden');
     $("copySrcPath").focus();
+    loadCopyJobs();
   }
-  function closeCopy() { $("copyOverlay").classList.add('hidden'); focusActiveTerm(); }
+  function closeCopy() {
+    $("copyOverlay").classList.add('hidden');
+    if (copyPollTimer) { clearTimeout(copyPollTimer); copyPollTimer = null; }
+    activeCopyJobId = null;
+    focusActiveTerm();
+  }
+
+  let activeCopyJobId = null;
+  let copyPollTimer = null;
+
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    const units = ['Б','КБ','МБ','ГБ','ТБ'];
+    let i = 0; let v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? String(Math.round(v)) : v.toFixed(1)) + ' ' + units[i];
+  }
+  function fmtEta(sec) {
+    sec = Number(sec || 0);
+    if (!sec || sec < 0) return '—';
+    const h = Math.floor(sec/3600), m = Math.floor((sec%3600)/60), s = Math.floor(sec%60);
+    if (h) return `${h}ч ${String(m).padStart(2,'0')}м`;
+    if (m) return `${m}м ${String(s).padStart(2,'0')}с`;
+    return `${s}с`;
+  }
+  function setCopyProgress(job) {
+    const wrap = $("copyProgressWrap");
+    if (!job) { wrap.style.display='none'; return; }
+    wrap.style.display='block';
+    const total = Number(job.bytes_total || 0);
+    const done = Number(job.bytes_done || 0);
+    const pct = total > 0 ? Math.min(100, (done/total)*100) : (job.status === 'done' ? 100 : 0);
+    const bar = $("copyProgressBar");
+    bar.style.width = pct.toFixed(2) + '%';
+    bar.className = 'copy-progress-bar' + (job.status==='error' ? ' err' : (job.status==='done' ? ' done' : ''));
+    $("copyProgressPct").textContent = total > 0 ? pct.toFixed(1) + '%' : (job.status || '');
+    $("copyProgressLabel").textContent = job.status === 'running' ? 'Передача идёт' :
+      job.status === 'queued' ? 'В очереди' :
+      job.status === 'done' ? 'Готово' :
+      job.status === 'error' ? 'Ошибка' :
+      job.status === 'cancelled' ? 'Остановлено' : 'Передача';
+    $("copySpeed").textContent = 'Скорость: ' + (job.speed_bps ? fmtBytes(job.speed_bps) + '/с' : '—');
+    $("copyEta").textContent = 'ETA: ' + (job.eta_sec ? fmtEta(job.eta_sec) : '—');
+    $("copyBytes").textContent = total > 0 ? `${fmtBytes(done)} / ${fmtBytes(total)}` : (done ? fmtBytes(done) : '0 / ?');
+    $("copyMode").textContent = job.mode ? `режим: ${job.mode}` : '';
+    const err = $("copyErr");
+    if (job.error && job.status !== 'done') { err.style.display='block'; err.textContent = 'Ошибка: ' + job.error; }
+    else { err.style.display='none'; err.textContent=''; }
+    $("copyRetry").style.display = (job.status === 'error' || job.status === 'cancelled') ? '' : 'none';
+    $("copyCancel").style.display = (job.status === 'running' || job.status === 'queued' || job.status === 'cancelling') ? '' : 'none';
+  }
+
+  function renderCopyJobs(jobs) {
+    const box = $("copyJobsList");
+    if (!jobs || !jobs.length) { box.textContent = 'Нет задач'; box.classList.add('muted'); return; }
+    box.classList.remove('muted');
+    box.innerHTML = jobs.map(j => {
+      const total = Number(j.bytes_total||0), done = Number(j.bytes_done||0);
+      const pct = total>0 ? Math.min(100,(done/total)*100).toFixed(1)+'%' : '';
+      const stClass = 'st-' + (j.status||'');
+      const name = (j.src_server_name||'?') + ' → ' + (j.dst_server_name||'?');
+      const path = (j.src_path || (j.src_paths&&j.src_paths[0]) || '') + ' → ' + (j.dst_path||'');
+      const meta = [j.status, pct, j.mode, j.progress || j.error || ''].filter(Boolean).join(' · ');
+      return `<div class="copy-job-row">
+        <div>
+          <div><b>${escapeHtml(name)}</b> <span class="${stClass}">${escapeHtml(j.status||'')}</span></div>
+          <div class="meta" title="${escapeAttr(path)}">${escapeHtml(path)}</div>
+          <div class="meta" title="${escapeAttr(meta)}">${escapeHtml(meta)}</div>
+        </div>
+        <div>
+          ${(j.status==='error'||j.status==='cancelled') ? `<button class="btn" data-copy-retry="${escapeAttr(j.id)}">Продолжить</button>` : ''}
+          ${(j.status==='running'||j.status==='queued') ? `<button class="btn" data-copy-cancel="${escapeAttr(j.id)}">Стоп</button>` : ''}
+          <button class="btn" data-copy-watch="${escapeAttr(j.id)}">Открыть</button>
+        </div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('[data-copy-retry]').forEach(btn => btn.addEventListener('click', async () => {
+      try { await api('/api/copy/' + encodeURIComponent(btn.dataset.copyRetry) + '/retry', {method:'POST'}); watchCopyJob(btn.dataset.copyRetry); loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    }));
+    box.querySelectorAll('[data-copy-cancel]').forEach(btn => btn.addEventListener('click', async () => {
+      try { await api('/api/copy/' + encodeURIComponent(btn.dataset.copyCancel) + '/cancel', {method:'POST'}); loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    }));
+    box.querySelectorAll('[data-copy-watch]').forEach(btn => btn.addEventListener('click', () => watchCopyJob(btn.dataset.copyWatch)));
+  }
+
+  let trayDismissed = false;
+  let lastTrayJobId = null;
+
+  async function loadCopyJobs() {
+    try {
+      const r = await api('/api/copy/jobs?limit=20');
+      const jobs = r.jobs || [];
+      renderCopyJobs(jobs);
+      updateCopyTray(jobs);
+    } catch(e) { /* ignore */ }
+  }
+
+  function updateCopyTray(jobs) {
+    const tray = $("copyTray");
+    const active = jobs.find(j => j.status === 'running' || j.status === 'queued' || j.status === 'cancelling');
+    const failed = jobs.find(j => j.status === 'error' || j.status === 'cancelled');
+    const job = active || failed;
+    if (active) trayDismissed = false;
+    if (!job || trayDismissed) { tray.classList.add('hidden'); return; }
+    lastTrayJobId = job.id;
+    tray.classList.remove('hidden');
+    const total = Number(job.bytes_total||0), done = Number(job.bytes_done||0);
+    const pct = total>0 ? Math.min(100,(done/total)*100) : 0;
+    $("copyTrayFill").style.width = pct.toFixed(1) + '%';
+    $("copyTrayFill").className = 'copy-tray-fill' + (job.status==='error' ? ' err' : '');
+    const txt = `${job.src_server_name||'?'} → ${job.dst_server_name||'?'} · ${job.status}` +
+      (total>0 ? ` · ${pct.toFixed(1)}% (${fmtBytes(done)}/${fmtBytes(total)})` : '') +
+      (job.error && job.status==='error' ? ` · ${job.error.slice(0,90)}` : '');
+    $("copyTrayText").textContent = txt;
+    $("copyTraySpeed").textContent = job.speed_bps ? fmtBytes(job.speed_bps) + '/с' + (job.eta_sec ? ` · ${fmtEta(job.eta_sec)}` : '') : '';
+    $("copyTrayRetry").style.display = (job.status === 'error' || job.status === 'cancelled') ? '' : 'none';
+  }
+
+  async function watchCopyJob(jobId) {
+    activeCopyJobId = jobId;
+    if (copyPollTimer) { clearTimeout(copyPollTimer); copyPollTimer = null; }
+    const poll = async () => {
+      if (!activeCopyJobId) return;
+      try {
+        const j = await api('/api/copy/' + encodeURIComponent(activeCopyJobId));
+        setCopyProgress(j);
+        $("copyMsg").textContent = j.progress || j.status || '';
+        if (j.status === 'done') {
+          $("copyMsg").textContent = `Готово${j.mode ? ` (${j.mode})` : ''}. Объектов: ${j.result?.copied_count ?? '?'}. Цель: ${j.result?.target || j.dst_path || ''}`;
+          const dst = state.panes[state.destPaneId]; const src = state.panes[state.sourcePaneId];
+          if (dst && dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
+          if (src && src.fm && src.fm.open) loadFM(src.id, src.fm.path);
+          loadCopyJobs();
+          return;
+        }
+        if (j.status === 'error' || j.status === 'cancelled') {
+          $("copyMsg").textContent = (j.status === 'cancelled' ? 'Остановлено. ' : 'Ошибка: ') + (j.error || '') + ' — можно нажать «Перепнуть / продолжить».';
+          loadCopyJobs();
+          return;
+        }
+      } catch(e) {
+        $("copyMsg").textContent = 'Ошибка опроса: ' + (e.data?.error || e.message);
+      }
+      copyPollTimer = setTimeout(poll, 1200);
+    };
+    poll();
+  }
 
   async function runCopy() {
     const src = state.panes[state.sourcePaneId];
@@ -1012,37 +1165,19 @@
     };
     if (copyPayload && copyPayload.src_paths && copyPayload.src_paths.length) {
       body.src_paths = copyPayload.src_paths;
-      // keep src_path as context only; backend will use src_paths
     }
     if ((!body.src_path && !(body.src_paths && body.src_paths.length)) || !body.dst_path) { $("copyMsg").textContent = 'Укажите источник и назначение'; return; }
-    $("copyMsg").textContent = 'Копирование...';
+    $("copyMsg").textContent = 'Запуск...';
     try {
       const started = await api('/api/copy', {method:'POST', body: JSON.stringify(body)});
       if (!started.background) {
         $("copyMsg").textContent = started.ok ? `Готово. Скопировано объектов: ${started.copied_count}. Цель: ${started.target}` : ('Ошибка: ' + (started.error||''));
+        loadCopyJobs();
         return;
       }
-      const jobId = started.job_id;
-      $("copyMsg").textContent = `Фоновое копирование запущено (${jobId})...`;
-      for (;;) {
-        await new Promise(r => setTimeout(r, 1500));
-        const j = await api('/api/copy/' + encodeURIComponent(jobId));
-        if (j.status === 'queued' || j.status === 'running') {
-          const mode = j.result?.mode ? ` · ${j.result.mode}` : '';
-          $("copyMsg").textContent = `Копирование (${j.status}${mode})... ${j.items||1} объект(ов)` +
-            (j.progress ? ` · ${j.progress}` : '');
-          continue;
-        }
-        if (j.status === 'done') {
-          const res = j.result || {};
-          $("copyMsg").textContent = `Готово${res.mode ? ` (${res.mode})` : ''}. Скопировано объектов: ${res.copied_count ?? '?'}. Цель: ${res.target || ''}`;
-          if (dst.fm && dst.fm.open) loadFM(dst.id, dst.fm.path);
-          if (src.fm && src.fm.open) loadFM(src.id, src.fm.path);
-        } else {
-          $("copyMsg").textContent = 'Ошибка: ' + (j.error || j.status);
-        }
-        break;
-      }
+      $("copyMsg").textContent = `Задача ${started.job_id} запущена...`;
+      loadCopyJobs();
+      watchCopyJob(started.job_id);
     } catch(e) {
       $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message);
     }
@@ -1851,6 +1986,24 @@
     $("copyClose").addEventListener('click', closeCopy);
     $("copyRun").addEventListener('click', runCopy);
     $("copySwap").addEventListener('click', swapCopy);
+    $("copyJobsRefresh").addEventListener('click', loadCopyJobs);
+    $("copyTrayOpen").addEventListener('click', () => { openCopy(); if (lastTrayJobId) watchCopyJob(lastTrayJobId); });
+    $("copyTrayRetry").addEventListener('click', async () => {
+      if (!lastTrayJobId) return;
+      try { trayDismissed = false; await api('/api/copy/' + encodeURIComponent(lastTrayJobId) + '/retry', {method:'POST'}); loadCopyJobs(); }
+      catch(e) { /* ignore */ }
+    });
+    $("copyTrayClose").addEventListener('click', () => { trayDismissed = true; $("copyTray").classList.add('hidden'); });
+    $("copyRetry").addEventListener('click', async () => {
+      if (!activeCopyJobId) return;
+      try { await api('/api/copy/' + encodeURIComponent(activeCopyJobId) + '/retry', {method:'POST'}); watchCopyJob(activeCopyJobId); loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    });
+    $("copyCancel").addEventListener('click', async () => {
+      if (!activeCopyJobId) return;
+      try { await api('/api/copy/' + encodeURIComponent(activeCopyJobId) + '/cancel', {method:'POST'}); loadCopyJobs(); }
+      catch(e) { $("copyMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    });
 
     // close overlays on background click
     ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
@@ -1922,6 +2075,8 @@
       await loadServers();
       await loadSession();
       setInterval(idleTick, 3000);
+      setInterval(loadCopyJobs, 3000);
+      loadCopyJobs();
     } catch (e) {
       console.error('mc-web init failed', e);
       const ctx = $("activeContext");
