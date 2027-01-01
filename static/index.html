@@ -37,6 +37,7 @@
           <option value="3600">тишина 60 мин</option>
         </select>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
+        <button class="btn" id="btnWG" title="Клиенты WireGuard (WG-адреса для машин за NAT)">WG</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
       </div>
     </header>
@@ -124,6 +125,76 @@
           </div>
           <div id="srvMsg" class="muted"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- WireGuard clients modal -->
+  <div id="wgOverlay" class="overlay hidden">
+    <div class="modal wg-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Клиенты WireGuard</div>
+          <div class="modal-sub" id="wgSub">wg0 · 10.99.0.0/24</div>
+        </div>
+        <div class="row">
+          <button class="btn" id="wgRefresh">Обновить</button>
+          <button class="btn" id="wgClose">✕</button>
+        </div>
+      </div>
+      <div id="wgBody" class="side-body">
+        <div class="wg-add">
+          <div class="form-title">Настройки WG (endpoint и параметры выдачи)</div>
+          <div class="row2">
+            <label>Endpoint по умолчанию<input id="wgDefEndpoint" class="input" placeholder="wg.example.com:51820" /></label>
+            <label>AllowedIPs клиента<input id="wgDefAllowed" class="input" placeholder="10.99.0.0/24" /></label>
+          </div>
+          <label>Публичный ключ сервера (пусто = брать из wg show)<input id="wgDefPub" class="input" placeholder="авто" /></label>
+          <div class="form-actions">
+            <button class="btn" id="wgSaveSettings">Сохранить настройки</button>
+            <span class="muted">Переопределяется переменными MCWEB_WG_* и настройками здесь.</span>
+          </div>
+        </div>
+        <div class="wg-add">
+          <div class="form-title">Новый клиент (ключ выдаётся один раз)</div>
+          <div class="row2">
+            <label>Имя<input id="wgName" class="input" placeholder="laptop-wg" /></label>
+            <label>Примечание<input id="wgNote" class="input" placeholder="машина за NAT" /></label>
+          </div>
+          <div class="row2">
+            <label>Endpoint (домен:порт)<input id="wgEndpoint" class="input" placeholder="wg.example.com:51820" /></label>
+            <label>AllowedIPs клиента (необязательно)<input id="wgAllowed" class="input" placeholder="10.99.0.0/24" /></label>
+          </div>
+          <label><input type="checkbox" id="wgCreateServer" /> Сразу добавить как SSH-сервер в mc-web</label>
+          <div id="wgServerFields" style="display:none">
+            <div class="row2">
+              <label>Имя сервера<input id="wgServerName" class="input" placeholder="laptop-wg" /></label>
+              <label>SSH-пользователь<input id="wgServerUser" class="input" value="root" /></label>
+            </div>
+            <div class="row2">
+              <label>SSH-порт<input id="wgServerPort" class="input" type="number" value="22" /></label>
+              <label>Путь к ключу на cons<input id="wgServerKey" class="input" placeholder="/root/.ssh/id_ed25519" /></label>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="wgAdd">Сгенерировать клиент</button>
+            <span id="wgMsg" class="muted"></span>
+          </div>
+        </div>
+        <div id="wgGenerated" class="wg-generated" style="display:none">
+          <div class="form-title">Конфиг клиента — показывается только сейчас</div>
+          <textarea id="wgConfigText" class="input wg-config-text" readonly></textarea>
+          <div class="form-actions">
+            <button class="btn primary" id="wgDownload">Скачать .conf</button>
+            <button class="btn" id="wgCopy">Скопировать</button>
+            <button class="btn" id="wgDone">Готово, скрыть</button>
+            <span class="muted">Приватный ключ не сохраняется на сервере. Поставьте файл в /etc/wireguard/wg0.conf на клиенте.</span>
+          </div>
+        </div>
+        <table class="table">
+          <thead><tr><th>Имя / IP</th><th>Публичный ключ</th><th>Endpoint · handshake</th><th>Трафик ↓ / ↑</th><th></th></tr></thead>
+          <tbody id="wgClients"></tbody>
+        </table>
       </div>
     </div>
   </div>

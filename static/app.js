@@ -27,6 +27,8 @@
 
   function uid() { return 'p' + Math.random().toString(36).slice(2, 10); }
   function esc(s) { return (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  const escapeHtml = esc;
+  const escapeAttr = esc;
 
   async function api(url, opts={}) {
     const res = await fetch(url, { headers: {'Content-Type':'application/json'}, ...opts });
@@ -1195,6 +1197,111 @@
     openCopy();
   }
 
+  // ---------- WireGuard clients ----------
+  let wgData = null;
+  let wgSettingsTouched = false;
+
+  function wgAge(ts) {
+    if (!ts) return '—';
+    const d = Math.floor(Date.now()/1000 - Number(ts));
+    if (d < 0) return 'только что';
+    if (d < 60) return d + 'с назад';
+    if (d < 3600) return Math.floor(d/60) + 'м назад';
+    if (d < 86400) return Math.floor(d/3600) + 'ч назад';
+    return Math.floor(d/86400) + 'д назад';
+  }
+
+  async function openWG() {
+    $("wgOverlay").classList.remove('hidden');
+    $("wgMsg").textContent = '';
+    await loadWG();
+  }
+  function closeWG() {
+    $("wgOverlay").classList.add('hidden');
+    $("wgConfigText").value = '';
+    $("wgGenerated").style.display = 'none';
+    focusActiveTerm();
+  }
+
+  async function loadWG() {
+    try {
+      wgData = await api('/api/wg/status');
+      const iface = wgData.interface || {};
+      $("wgSub").textContent = `${iface.interface||'wg0'} · ${iface.address||''} · endpoint ${iface.endpoint||''} · активно ${iface.active_count||0}`;
+      const st = wgData.settings || {};
+      if (!wgSettingsTouched) {
+        $("wgDefEndpoint").value = st.endpoint || iface.endpoint || '';
+        $("wgDefAllowed").value = st.client_allowed_ips || '';
+        $("wgDefPub").value = st.server_public_key || '';
+      }
+      $("wgEndpoint").placeholder = st.endpoint || iface.endpoint || 'wg.example.com:51820';
+      $("wgAllowed").placeholder = st.client_allowed_ips || '10.99.0.0/24';
+      const rows = (wgData.clients||[]).map(c => {
+        const badge = c.active ? '<span class="st-done">активен</span>' : (c.revoked_at ? '<span class="st-error">отозван</span>' : '<span class="muted">не на связи</span>');
+        const srv = c.server_id ? ` · <a href="#" data-wg-srv="${c.server_id}">сервер #${c.server_id}</a>` : '';
+        return `<tr>
+          <td><b>${escapeHtml(c.name||'')}</b> ${badge}<div class="muted">${escapeHtml(c.ip||'')}${srv}</div>
+            ${c.note ? `<div class="muted">${escapeHtml(c.note)}</div>` : ''}</td>
+          <td class="muted" style="font-family:monospace;font-size:11px">${escapeHtml((c.pubkey||'').slice(0,24))}…</td>
+          <td>${c.endpoint ? escapeHtml(c.endpoint) + '<div class="muted">' + wgAge(c.last_handshake) + '</div>' : (c.revoked_at ? 'отозван ' + wgAge(c.revoked_at) : '—')}</td>
+          <td class="muted">${fmtBytes(c.rx)} / ${fmtBytes(c.tx)}</td>
+          <td>${c.active ? `<button class="btn danger" data-wg-revoke="${c.id}">Отозвать</button>` : ''}</td>
+        </tr>`;
+      }).join('');
+      $("wgClients").innerHTML = rows || '<tr><td colspan="5" class="muted">Клиентов пока нет</td></tr>';
+      $("wgClients").querySelectorAll('[data-wg-revoke]').forEach(btn => btn.addEventListener('click', async () => {
+        if (!confirm('Отозвать этого WG-клиента? Подключение оборвётся сразу.')) return;
+        try {
+          await api('/api/wg/clients/' + encodeURIComponent(btn.dataset.wgRevoke) + '/revoke', {method:'POST'});
+          $("wgMsg").textContent = 'Клиент отозван';
+          await loadWG();
+        } catch(e) { $("wgMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+      }));
+    } catch(e) {
+      $("wgClients").innerHTML = `<tr><td colspan="5" class="copy-err" style="display:block">Ошибка: ${escapeHtml(e.data?.error || e.message)}</td></tr>`;
+    }
+  }
+
+  async function wgAddClient() {
+    const body = {
+      name: $("wgName").value.trim(),
+      note: $("wgNote").value.trim(),
+      endpoint: $("wgEndpoint").value.trim(),
+      allowed_ips: $("wgAllowed").value.trim(),
+      create_server: $("wgCreateServer").checked,
+    };
+    if (body.create_server) {
+      body.server_name = $("wgServerName").value.trim() || body.name;
+      body.server_user = $("wgServerUser").value.trim() || 'root';
+      body.server_port = Number($("wgServerPort").value) || 22;
+      body.server_key = $("wgServerKey").value.trim();
+    }
+    $("wgMsg").textContent = 'Генерация...';
+    try {
+      const res = await api('/api/wg/clients', {method:'POST', body: JSON.stringify(body)});
+      $("wgConfigText").value = res.config || '';
+      $("wgGenerated").style.display = 'block';
+      $("wgMsg").textContent = `Клиент ${res.name} (${res.ip}) создан${res.server_id ? `, сервер #${res.server_id}` : ''}`;
+      $("wgName").value = '';
+      $("wgNote").value = '';
+      await loadWG();
+    } catch(e) {
+      $("wgMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message);
+    }
+  }
+
+  function wgDownloadConfig() {
+    const text = $("wgConfigText").value;
+    if (!text) return;
+    const name = ($("wgName").value.trim() || 'mcweb-wg') + '.conf';
+    const blob = new Blob([text], {type:'text/plain'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
   // ---------- Side panel (services/monitor/logs) ----------
   let sideMode = null; // 'services' | 'monitor' | 'logs'
   function openSide(mode) {
@@ -1842,7 +1949,7 @@
       try { p.term?.reset(); } catch(e) {}
       try { p.term?.clear(); } catch(e) {}
     });
-    ["paletteOverlay","serversOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
       const el = $(id); if (el) el.classList.add('hidden');
     });
     if (document.activeElement?.blur) document.activeElement.blur();
@@ -1983,6 +2090,33 @@
     ['keydown','mousedown','wheel','touchstart'].forEach(ev =>
       document.addEventListener(ev, noteActivity, {passive:true, capture:true}));
 
+    $("btnWG").addEventListener('click', openWG);
+    $("wgClose").addEventListener('click', closeWG);
+    $("wgRefresh").addEventListener('click', loadWG);
+    $("wgAdd").addEventListener('click', wgAddClient);
+    ['wgDefEndpoint','wgDefAllowed','wgDefPub'].forEach(id => $(id).addEventListener('input', () => { wgSettingsTouched = true; }));
+    $("wgSaveSettings").addEventListener('click', async () => {
+      $("wgMsg").textContent = 'Сохранение...';
+      try {
+        await api('/api/wg/settings', {method:'PUT', body: JSON.stringify({
+          endpoint: $("wgDefEndpoint").value.trim(),
+          client_allowed_ips: $("wgDefAllowed").value.trim(),
+          server_public_key: $("wgDefPub").value.trim(),
+        })});
+        $("wgMsg").textContent = 'Настройки сохранены';
+        wgSettingsTouched = false;
+        await loadWG();
+      } catch(e) { $("wgMsg").textContent = 'Ошибка: ' + (e.data?.error || e.message); }
+    });
+    $("wgDownload").addEventListener('click', wgDownloadConfig);
+    $("wgDone").addEventListener('click', () => { $("wgConfigText").value=''; $("wgGenerated").style.display='none'; });
+    $("wgCopy").addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText($("wgConfigText").value); $("wgMsg").textContent = 'Скопировано'; }
+      catch(e) { $("wgConfigText").select(); document.execCommand('copy'); $("wgMsg").textContent = 'Скопировано'; }
+    });
+    $("wgCreateServer").addEventListener('change', (e) => {
+      $("wgServerFields").style.display = e.target.checked ? '' : 'none';
+    });
     $("copyClose").addEventListener('click', closeCopy);
     $("copyRun").addEventListener('click', runCopy);
     $("copySwap").addEventListener('click', swapCopy);
@@ -2060,7 +2194,8 @@
       }
       // Escape closes side/copy/servers when open
       if (e.key === 'Escape') {
-        if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
+        if (!$("wgOverlay").classList.contains('hidden')) { closeWG(); e.preventDefault(); }
+        else if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }
         else if (!$("serversOverlay").classList.contains('hidden')) { closeServers(); e.preventDefault(); }
         else if (!$("auditOverlay").classList.contains('hidden')) { closeAudit(); e.preventDefault(); }

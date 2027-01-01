@@ -62,7 +62,7 @@ DEBIAN_SUITES = {
     "bullseye": "bullseye", "bookworm": "bookworm", "trixie": "trixie", "forky": "forky",
 }
 
-UA = {"User-Agent": "mc-web-audit/1.0 (+https://cons.docentnecod.ru)"}
+UA = {"User-Agent": "mc-web-audit/1.0"}
 
 _refresh_lock = asyncio.Lock()
 _nvd_lock = threading.Lock()

@@ -7,11 +7,11 @@ set -euo pipefail
 MCWEB_KEY="${MCWEB_KEY:-/root/.ssh/mcweb_id_ed25519}"
 P2P_KEY="${P2P_KEY:-/root/.ssh/mcweb-p2p_ed25519}"
 # "user@host:port" entries reachable from each other
+# Replace with your own hosts before running (example entries below).
 P2P_HOSTS=(
   "root@127.0.0.1:22"
-  "root@132.243.195.2:48021"
-  "root@docentnecod.ru:22"
-  "root@cz.docentnecod.ru:23324"
+  "root@host1.example.com:22"
+  "root@host2.example.com:22"
 )
 
 ssh_cmd() {

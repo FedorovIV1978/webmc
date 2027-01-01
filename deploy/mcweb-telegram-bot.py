@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """mc-web Telegram informer / approval bridge (stdlib only, no bot token in mc-web).
 
-Deploy on a host with access to api.telegram.org (e.g. 132.243.195.2).
+Deploy on a host with access to api.telegram.org.
 Config (chmod 600): /opt/mcweb-telegram-bot/bot.conf
   TG_BOT_TOKEN=123456:AA...
-  MCWEB_API=https://cons.docentnecod.ru
+  MCWEB_API=https://cons.example.com
   MCWEB_CERT=/opt/mcweb-telegram-bot/bridge.crt
   MCWEB_KEY=/opt/mcweb-telegram-bot/bridge.key
   TG_CHAT_ID=123456789            # optional extra pin
@@ -44,7 +44,7 @@ def load_conf():
 
 CFG = load_conf()
 TOKEN = CFG.get("TG_BOT_TOKEN", "")
-API = (CFG.get("MCWEB_API") or "https://cons.docentnecod.ru").rstrip("/")
+API = (CFG.get("MCWEB_API") or "https://cons.example.com").rstrip("/")
 CERT = CFG.get("MCWEB_CERT") or ""
 KEY = CFG.get("MCWEB_KEY") or ""
 PIN_CHAT = CFG.get("TG_CHAT_ID") or ""

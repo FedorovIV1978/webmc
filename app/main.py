@@ -20,6 +20,7 @@ import audit
 import feeds
 import remediate
 import telegram as tg
+import wg
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -614,7 +615,7 @@ async def _run_pipe_copy(src_server, dst_server, src_path, dst_path, progress_cb
     return {"ok": True, "copied_count": 1, "target": dst_path, "mode": "ssh-pipe", "is_dir": is_dir}
 
 
-# --- Resumable relay copy through mc-web (works for reverse tunnels like kseniya:2255) ---
+# --- Resumable relay copy through mc-web (works for reverse-tunnel hosts) ---
 RELAY_CHUNK = 4 * 1024 * 1024
 RELAY_MAX_ATTEMPTS = 20
 
@@ -846,7 +847,7 @@ def _parse_rsync_progress(line):
 
 # --- P2P rsync between SSH hosts (direct host->host, resumable, zero Python buffering) ---
 P2P_KEY = os.environ.get("MCWEB_P2P_KEY", "/root/.ssh/mcweb-p2p_ed25519")
-P2P_SELF_HOST = os.environ.get("MCWEB_P2P_SELF_HOST", "45.143.139.200")
+P2P_SELF_HOST = os.environ.get("MCWEB_P2P_SELF_HOST", "")
 _p2p_probe_cache = {}   # (src_id, dst_id) -> (bool, ts)
 
 
@@ -858,10 +859,12 @@ def _p2p_endpoint(server):
     port = int(server.get("port") or 22)
     user = server.get("username") or "root"
     if host in ("127.0.0.1", "localhost"):
-        # reverse-tunnel slots (e.g. kseniya :2255) terminate on the mc-web host only
+        # reverse-tunnel slots (non-22 ports on localhost) terminate on the mc-web host only
         if port != 22:
             return None
         host = P2P_SELF_HOST
+        if not host:
+            return None
     return (user, host, port)
 
 
@@ -1425,6 +1428,84 @@ async def api_copy_cancel(request):
     _copy_job_update(job_id, status="cancelling", phase="cancel",
                      progress="останавливаю...", error="")
     return web.json_response({"ok": True, "job_id": job_id, "status": "cancelling"})
+
+
+# --- WireGuard clients (console-managed NAT clients) ---
+
+async def api_wg_status(request):
+    try:
+        return web.json_response(await asyncio.to_thread(wg.status))
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
+async def api_wg_add(request):
+    data = await request.json()
+    name = (data.get("name") or "").strip()[:64]
+    note = (data.get("note") or "").strip()[:200]
+    allowed = (data.get("allowed_ips") or "").strip()
+    endpoint = (data.get("endpoint") or "").strip()
+    if allowed and not re.match(r"^[0-9./, ]+$", allowed):
+        return web.json_response({"error": "allowed_ips: только CIDR"}, status=400)
+    if endpoint and not re.match(r"^[A-Za-z0-9._-]+:\d{2,5}$", endpoint):
+        return web.json_response({"error": "endpoint: формат host:port"}, status=400)
+    cert_key = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(wg.add_client, name, note, cert_key, allowed or None, endpoint or None)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    server_id = None
+    if data.get("create_server"):
+        srv = {
+            "name": (data.get("server_name") or name or ("wg-" + res["ip"])).strip()[:64],
+            "type": "ssh", "host": res["ip"],
+            "port": int(data.get("server_port") or 22),
+            "username": (data.get("server_user") or "root").strip()[:64],
+            "auth": "key", "key_path": (data.get("server_key") or "").strip()[:200] or None,
+            "os_type": "linux", "meta": "{}",
+        }
+        server_id = db.upsert_server(srv)
+        wg.set_server_id(res["id"], server_id)
+    db.audit(0, "wg", "wg:add",
+             f"{res['name']} {res['ip']}" + (f" -> server #{server_id}" if server_id else ""), cert_key)
+    res["server_id"] = server_id
+    res["ok"] = True
+    return web.json_response(res)
+
+
+async def api_wg_settings(request):
+    data = await request.json()
+    patch = {}
+    for key in ("endpoint", "client_allowed_ips", "server_public_key"):
+        if key in data:
+            val = str(data.get(key) or "").strip()
+            if key == "endpoint" and val and not re.match(r"^[A-Za-z0-9._-]+:\d{2,5}$", val):
+                return web.json_response({"error": "endpoint: формат host:port"}, status=400)
+            if key == "client_allowed_ips" and val and not re.match(r"^[0-9./, ]+$", val):
+                return web.json_response({"error": "client_allowed_ips: только CIDR"}, status=400)
+            if key == "server_public_key" and val and not re.match(r"^[A-Za-z0-9+/]{43}=$", val):
+                return web.json_response({"error": "server_public_key: некорректный ключ"}, status=400)
+            patch[key] = val
+    settings = await asyncio.to_thread(wg.save_settings, patch) if patch else wg.get_all_settings()
+    if patch:
+        db.audit(0, "wg", "wg:settings", ", ".join(sorted(patch.keys())), cert_identity(request))
+    return web.json_response({"ok": True, "settings": settings})
+
+
+async def api_wg_revoke(request):
+    cid = int(request.match_info["id"])
+    cert_key = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(wg.revoke_client, cid, "", cert_key)
+    except KeyError as e:
+        return web.json_response({"error": str(e)}, status=404)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    db.audit(0, "wg", "wg:revoke", f"{res['ip']} {res['pubkey'][:12]}", cert_key)
+    return web.json_response({"ok": True, **res})
+
 
 # --- system actions: Linux (SSH) + Windows (agent) ---
 
@@ -2254,6 +2335,7 @@ async def security_headers(request, handler):
 
 def make_app():
     db.init_db()
+    wg.import_existing()
     remediate.init_remediation_tables()
     remediate.seed_whitelist()
     tg.init_tables()
@@ -2276,6 +2358,10 @@ def make_app():
     app.router.add_delete("/api/commands/{id}", api_command_delete)
     app.router.add_put("/api/commands/{id}", api_command_update)
     app.router.add_get("/api/fs/list", api_fs_list)
+    app.router.add_get("/api/wg/status", api_wg_status)
+    app.router.add_put("/api/wg/settings", api_wg_settings)
+    app.router.add_post("/api/wg/clients", api_wg_add)
+    app.router.add_post("/api/wg/clients/{id}/revoke", api_wg_revoke)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_get("/api/copy/jobs", api_copy_jobs)
     app.router.add_get("/api/copy/{id}", api_copy_job)

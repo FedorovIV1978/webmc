@@ -4,7 +4,7 @@
 
   Example:
     powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 `
-      -ServerUrl wss://cons.docentnecod.ru:9443/agent/ws `
+      -ServerUrl wss://cons.example.com:9443/agent/ws `
       -AgentId pc -CertPfx C:\Temp\agent-win.p12 -CertPass 'secret'
 
   Uninstall:

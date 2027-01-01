@@ -51,16 +51,16 @@ cp deploy/mc-web.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now mc-web
 
 # 3) Выпустить серверный сертификат и настроить nginx
-#	Domen: cons.example.ru, A-запись на этот сервер
-certbot certonly --webroot -w /var/www/html -d cons.example.ru -m admin@example.ru --agree-tos
-cp deploy/nginx-cons.conf /etc/nginx/sites-available/cons.example.ru
-sed -i 's/cons\.docentnecod\.ru/cons.example.ru/g' /etc/nginx/sites-available/cons.example.ru
-ln -sf /etc/nginx/sites-available/cons.example.ru /etc/nginx/sites-enabled/
+#   Домен: cons.example.com, A-запись на этот сервер
+certbot certonly --webroot -w /var/www/html -d cons.example.com -m admin@example.com --agree-tos
+cp deploy/nginx-cons.conf /etc/nginx/sites-available/cons.example.com
+sed -i 's/cons\.example\.com/ваш-домен/g' /etc/nginx/sites-available/cons.example.com
+ln -sf /etc/nginx/sites-available/cons.example.com /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 ```
 
 Клиентский сертификат для браузера: `certs/client-win.p12` (пароль задаётся при генерации).
-Импорт в ОС/браузер → открыть `https://cons.example.ru` → выбрать сертификат.
+Импорт в ОС/браузер → открыть `https://cons.example.com` → выбрать сертификат.
 
 ## Windows-агент (при нестабильном интернете)
 
@@ -80,7 +80,7 @@ nginx -t && systemctl reload nginx && systemctl restart mc-web
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 `
-  -ServerUrl wss://cons.example.ru:9443/agent/ws `
+  -ServerUrl wss://cons.example.com:9443/agent/ws `
   -AgentId pc -CertPfx C:\Temp\agent-pc.win.p12 -CertPass 'пароль'
 ```
 
@@ -102,11 +102,22 @@ powershell -ExecutionPolicy Bypass -File .\install-agent.ps1 `
 bash deploy/setup-p2p.sh
 ```
 
-Для хоста mc-web с `127.0.0.1` в БД задаётся внешний адрес через `MCWEB_P2P_SELF_HOST` (по умолчанию `45.143.139.200`); ключ — через `MCWEB_P2P_KEY`. Доступность P2P кешируется на 5 минут и проверяется перед копированием; при ошибке rsync возвращается явная ошибка (без молчаливого дублирования передачи).
+Для хоста mc-web с `127.0.0.1` в БД задаётся внешний адрес через `MCWEB_P2P_SELF_HOST` (по умолчанию не задан → P2P для локального хоста отключён); ключ — через `MCWEB_P2P_KEY`. Доступность P2P кешируется на 5 минут и проверяется перед копированием; при ошибке rsync возвращается явная ошибка (без молчаливого дублирования передачи).
+
+## Клиенты WireGuard (машины за NAT)
+
+Вкладка `WG` в консоли управляет пирами `wg0` на хосте mc-web:
+
+- «Настройки WG»: `Endpoint по умолчанию` (`домен:порт`), `AllowedIPs клиента`, публичный ключ сервера (по умолчанию берётся из `wg show`). Можно задать через переменные окружения `MCWEB_WG_IFACE`, `MCWEB_WG_CONF`, `MCWEB_WG_ENDPOINT`, `MCWEB_WG_SUBNET`, `MCWEB_WG_CLIENT_ALLOWED_IPS` — **персональные значения в репозиторий не вшиваются**.
+- «Сгенерировать клиент»: `wg genkey`/`wg pubkey`, следующий свободный IP из подсети, добавление пира в `wg0` и выдача `.conf` **один раз** (приватный ключ клиента на сервере не хранится).
+- Галочка «Сразу добавить как SSH-сервер в mc-web» создаёт запись сервера с `host=<WG IP>` — для машин за NAT это даёт прямой P2P rsync вместо релея.
+- «Отозвать»: `wg set wg0 peer <pubkey> remove` + удаление из `/etc/wireguard/wg0.conf`, без рестарта туннеля. TTL нет, отзыв только ручной. Существующие пиры импортируются автоматически при старте.
+
+Все операции пишутся в аудит с `cert_key`; права на `wg0.conf` — `0600`.
 
 ## Telegram-информер и подтверждения (каркас)
 
-Бот живёт отдельно от mc-web (например, на `132.243.195.2`, где есть доступ к `api.telegram.org`); **токен бота не хранится в mc-web**, и mc-web не обращается к Telegram. Связь — mTLS:
+Бот живёт отдельно от mc-web (на хосте с доступом к `api.telegram.org`); **токен бота не хранится в mc-web**, и mc-web не обращается к Telegram. Связь — mTLS:
 
 ```
 operator (mc-web UI) ──► POST /api/remediation/request-approval ──► one-time nonce + chat_id
@@ -125,7 +136,7 @@ bash deploy/ca-ops.sh issue mcweb-tg-bridge 365
 curl -sk --cert certs/client.crt --key certs/client.key \
   -H 'Content-Type: application/json' \
   -d '{"cert_key":"<16 hex из /api/session bridge-сертификата>","chat_id":"<ваш chat_id>"}' \
-  https://cons.docentnecod.ru/api/telegram/bind
+  https://cons.example.com/api/telegram/bind
 # на хосте бота: /opt/mcweb-telegram-bot/bot.conf (chmod 600) с TG_BOT_TOKEN,
 # MCWEB_API, MCWEB_CERT, MCWEB_KEY, TG_CHAT_ID, затем deploy/mcweb-telegram-bot.service
 ```
