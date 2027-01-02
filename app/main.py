@@ -883,7 +883,7 @@ _RSYNC_PROGRESS_RE = re.compile(
     r"([\d][\d.,\s]*)\s+(\d+)%\s+([\d.,]+)\s*([KMGTP]?B)/s\s+(\d+:\d+(?::\d+)?)")
 
 
-def _parse_rsync_progress(line):
+def _parse_rsync_progress(line, total=0):
     m = _RSYNC_PROGRESS_RE.search(line or "")
     if not m:
         return None
@@ -895,9 +895,12 @@ def _parse_rsync_progress(line):
                                  "GB": 1024**3, "TB": 1024**4}.get(m.group(4), 1)
     parts = [int(x) for x in m.group(5).split(":")]
     eta = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
-    total = int(done / (pct / 100.0)) if pct > 0 else 0
+    # Never derive total from rsync's rounded integer percent: it makes the
+    # displayed total/remaining grow within each percent bucket. Use the stable
+    # size measured before the transfer (stat / du -sb) instead.
+    total = int(total or 0)
     return {"bytes_done": done, "bytes_total": total, "speed_bps": speed,
-            "eta_sec": eta, "phase": "rsync"}
+            "eta_sec": eta, "phase": "rsync", "rsync_pct": pct}
 
 
 # --- P2P rsync between SSH hosts (direct host->host, resumable, zero Python buffering) ---
@@ -1047,10 +1050,9 @@ async def _run_p2p_copy(src_server, dst_server, src_path, dst_path, progress_cb=
                     continue
                 if "%" in line and progress_cb:
                     try:
-                        info = _parse_rsync_progress(line) or {}
+                        info = _parse_rsync_progress(line, total=src_size) or {}
                         info["mode"] = "p2p-rsync"
                         info["message"] = line
-                        info.setdefault("bytes_total", src_size)
                         progress_cb(info)
                     except Exception:
                         pass
@@ -1371,10 +1373,19 @@ async def _run_copy_job(job_id):
             "eta_sec": int(info.get("eta_sec") or 0),
         }
         cur = _copy_job_snapshot(job_id) or {}
-        if not patch["bytes_total"] and cur.get("bytes_total"):
-            patch["bytes_total"] = cur["bytes_total"]
-        if not patch["bytes_done"] and cur.get("bytes_done") and patch["phase"] not in ("done",):
-            patch["bytes_done"] = cur["bytes_done"]
+        cur_total = int(cur.get("bytes_total") or 0)
+        cur_done = int(cur.get("bytes_done") or 0)
+        # Keep a stable total (stat/du-sb). Never replace it with a derived/zero value,
+        # which makes "bytes left" grow and confuses the operator.
+        if not patch["bytes_total"] and cur_total:
+            patch["bytes_total"] = cur_total
+        elif cur_total and patch["bytes_total"] and patch["bytes_total"] != cur_total:
+            # prefer the larger stable/known total; don't jitter from rsync rounding
+            patch["bytes_total"] = max(cur_total, patch["bytes_total"])
+        if patch["bytes_total"] and patch["bytes_done"] > patch["bytes_total"]:
+            patch["bytes_done"] = patch["bytes_total"]
+        if not patch["bytes_done"] and cur_done and patch["phase"] not in ("done",):
+            patch["bytes_done"] = cur_done
         now = time.monotonic()
         # throttle DB writes; always keep in-memory fresh
         with _copy_jobs_lock:
