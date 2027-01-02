@@ -54,6 +54,7 @@ systemctl daemon-reload && systemctl enable --now mc-web
 #   Домен: cons.example.com, A-запись на этот сервер
 certbot certonly --webroot -w /var/www/html -d cons.example.com -m admin@example.com --agree-tos
 cp deploy/nginx-cons.conf /etc/nginx/sites-available/cons.example.com
+cp deploy/nginx-enroll-proxy.conf /opt/mc-web/nginx-enroll-proxy.conf
 sed -i 's/cons\.example\.com/ваш-домен/g' /etc/nginx/sites-available/cons.example.com
 ln -sf /etc/nginx/sites-available/cons.example.com /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
@@ -166,6 +167,25 @@ curl -sk --cert certs/client.crt --key certs/client.key \
   ```
   Все операции `ca:*` пишутся в журнал аудита. Рекомендуется хранить офлайн-копию `/opt/mc-web/ca/` (на отдельном носителе) и выпускать клиентские сертификаты на 90 дней. При компрометации `ca.key` — `bash deploy/ca-ops.sh reissue-ca` (архивирует старый CA и создаёт новый; все старые клиентские сертификаты перестают работать, требуется перевыпуск).
 
+## Привязка нового устройства по коду (Day 3)
+
+Панель использует двухзонный nginx: `/e`, `/api/enroll/claim`, `/api/enroll/status` и
+`/api/enroll/download` доступны **без клиентского сертификата**, всё остальное
+(`/`, `/ws/`, `/api/*`, кроме перечисленных) требует валидный mTLS-сертификат
+(проверяется и в nginx, и в `mtls_guard` приложения).
+
+1. На доверенном телефоне в панели: «Привязать» → выбрать имя/тип/срок → «Создать код».
+   Сервер генерирует одноразовый код из безопасного алфавита (`A-Za-z2-9`, группы `XXXX-XXXX-XXXX-XXXX`),
+   TTL по умолчанию 10 минут (`MCWEB_ENROLL_TTL`). В БД хранится только SHA-256 кода.
+2. На целевой машине открыть `https://<домен>/e`, ввести код. До подтверждения страница «спит».
+3. На телефоне нажать «Подтвердить». Выпускается новый сертификат, пароль `.p12`
+   показывается **только на телефоне** и ни при каких условиях не отдаётся `/e`.
+4. На целевой машине появляется кнопка одноразового скачивания `.p12`; пароль вводится
+   с экрана телефона. Повторное скачивание по тому же токену отклоняется.
+5. «Отклонить» гасит запрос. Все события пишутся в аудит (`enroll:*`, `ca:issued`).
+
+Face ID / Touch ID / Windows Hello (WebAuthn-утверждение) — следующий этап (Day 4).
+
 ## Дорожная карта
 
 - [ ] Двухпанельный файловый режим в стиле Midnight Commander (выбор файлов без ручного ввода путей)
@@ -174,4 +194,6 @@ curl -sk --cert certs/client.crt --key certs/client.key \
 - [x] Аудит уязвимостей по фидам (NVD, Debian/Ubuntu, OSV/GHSA, EPSS, CISA KEV)
 - [x] Режим «Авто по белому списку» с preflight/rollback для обновления пакетов (ручное подтверждение вне белого списка)
 - [ ] Избранные скрипты, теги, проектное редактирование
+- [x] Enrollment по одноразовому коду с подтверждением на доверенном устройстве (`/e`)
+- [ ] WebAuthn / passkey (Face ID) для подтверждения enrollment
 - [ ] Подтверждение опасных действий и расширенный аудит

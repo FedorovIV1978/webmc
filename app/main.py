@@ -22,6 +22,7 @@ import remediate
 import telegram as tg
 import wg
 import certs
+import enroll
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -1609,6 +1610,214 @@ async def api_wg_revoke(request):
     return web.json_response({"ok": True, **res})
 
 
+# --- enrollment (Day 3) ---
+
+ENROLL_HTML = r"""<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mc-web enrollment</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b1220;color:#e8eef7;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+    .card{width:min(560px,100%);background:#121c2b;border:1px solid #29405f;border-radius:14px;padding:24px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+    h1{margin:0 0 8px;font-size:24px} p{color:#9fb2c9;line-height:1.45}
+    label{display:block;margin:14px 0 6px;color:#c9d7e8}
+    input{width:100%;box-sizing:border-box;padding:14px 12px;border-radius:10px;border:1px solid #35506f;background:#09111b;color:#eef5ff;font-size:18px;letter-spacing:2px;text-transform:uppercase}
+    button,.btn{display:inline-block;margin-top:14px;padding:12px 16px;border-radius:10px;border:1px solid #3a6ea5;background:#1a3a5c;color:#fff;font-size:15px;cursor:pointer;text-decoration:none}
+    button:hover,.btn:hover{background:#24507d}
+    .muted{color:#9fb2c9;font-size:13px;margin-top:12px}
+    .ok{color:#7ee2a0} .err{color:#ff9b9b} .warn{color:#ffd37a}
+    .code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .hidden{display:none}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Получить сертификат</h1>
+    <p>Введите одноразовый код, который показан на доверенном телефоне в mc-web. После подтверждения на телефоне здесь появится кнопка скачивания сертификата <span class="code">.p12</span>.</p>
+    <label for="code">Код</label>
+    <input id="code" placeholder="K7M4-Q2WP-9N3D-8T6A" autocomplete="one-time-code" />
+    <button id="claimBtn">Продолжить</button>
+    <div id="msg" class="muted"></div>
+    <div id="after" class="hidden">
+      <p id="statusLine" class="warn"></p>
+      <p class="muted">Пароль от <span class="code">.p12</span> показывается только на телефоне (там же, где был выдан код). На этом компьютере пароль не отображается.</p>
+      <a id="downloadBtn" class="btn hidden" href="#">Скачать сертификат (.p12)</a>
+    </div>
+  </div>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = null;
+let poll = null;
+
+function setMsg(text, cls='muted'){ const el=$('msg'); el.className=cls; el.textContent=text; }
+
+async function claim(){
+  const code = $('code').value.trim();
+  if(!code){ setMsg('Введите код', 'err'); return; }
+  $('claimBtn').disabled = true;
+  setMsg('Проверяю код...');
+  try{
+    const r = await fetch('/api/enroll/claim', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({code})});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
+    token = d.token;
+    $('after').classList.remove('hidden');
+    $('downloadBtn').classList.add('hidden');
+    setMsg('Код принят. Подтвердите выдачу на телефоне.', 'ok');
+    updateStatus(d.status, d);
+    if(poll) clearInterval(poll);
+    poll = setInterval(checkStatus, 2000);
+    checkStatus();
+  }catch(e){
+    setMsg('Ошибка: ' + e.message, 'err');
+  }finally{
+    $('claimBtn').disabled = false;
+  }
+}
+
+function updateStatus(status, d){
+  const line = $('statusLine');
+  if(status === 'pending'){
+    line.className='warn';
+    line.textContent='Ожидание подтверждения на телефоне...';
+    $('downloadBtn').classList.add('hidden');
+  } else if(status === 'approved'){
+    line.className='ok';
+    line.textContent='Подтверждено. Можно скачать сертификат (один раз).';
+    const a = $('downloadBtn');
+    a.href = '/api/enroll/download?token=' + encodeURIComponent(token);
+    a.classList.remove('hidden');
+  } else if(status === 'consumed'){
+    line.className='ok';
+    line.textContent='Сертификат уже скачан. Если нужно повторно — запросите новый код.';
+    $('downloadBtn').classList.add('hidden');
+    if(poll) clearInterval(poll);
+  } else if(status === 'denied'){
+    line.className='err';
+    line.textContent='Запрос отклонён на телефоне.';
+    $('downloadBtn').classList.add('hidden');
+    if(poll) clearInterval(poll);
+  } else if(status === 'expired'){
+    line.className='err';
+    line.textContent='Код истёк. Запросите новый код на телефоне.';
+    $('downloadBtn').classList.add('hidden');
+    if(poll) clearInterval(poll);
+  } else {
+    line.className='muted';
+    line.textContent='Статус: ' + status;
+  }
+}
+
+async function checkStatus(){
+  if(!token) return;
+  try{
+    const r = await fetch('/api/enroll/status?token=' + encodeURIComponent(token));
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
+    updateStatus(d.status, d);
+  }catch(e){
+    // silent polling errors
+  }
+}
+
+$('claimBtn').addEventListener('click', claim);
+$('code').addEventListener('keydown', (e)=>{ if(e.key==='Enter') claim(); });
+$('code').addEventListener('input', ()=>{ $('code').value = $('code').value.toUpperCase(); });
+</script>
+</body>
+</html>"""
+
+
+async def api_enroll_page(request):
+    return web.Response(text=ENROLL_HTML, content_type="text/html", charset="utf-8")
+
+
+async def api_enroll_claim(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad json"}, status=400)
+    code = (data.get("code") or "").strip()
+    if not code:
+        return web.json_response({"error": "code required"}, status=400)
+    ip = request.headers.get("X-Real-IP") or request.remote or ""
+    res = await asyncio.to_thread(enroll.claim_code, code, ip)
+    if not res:
+        # generic message to avoid code probing
+        return web.json_response({"error": "код не найден, истёк или уже использован"}, status=404)
+    return web.json_response(res)
+
+
+async def api_enroll_status(request):
+    token = (request.query.get("token") or "").strip()
+    if not token:
+        return web.json_response({"error": "token required"}, status=400)
+    st = await asyncio.to_thread(enroll.public_status, token)
+    if not st:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.json_response(st)
+
+
+async def api_enroll_download(request):
+    token = (request.query.get("token") or "").strip()
+    if not token:
+        return web.json_response({"error": "token required"}, status=400)
+    res, err = await asyncio.to_thread(enroll.consume_download, token)
+    if err:
+        status = 404 if err == "not found" else 409
+        return web.json_response({"error": err}, status=status)
+    name = (res.get("cert_name") or "cert") + ".p12"
+    return web.FileResponse(path=res["p12_path"], headers={
+        "Content-Disposition": f'attachment; filename="{name}"'
+    })
+
+
+async def api_enroll_create(request):
+    data = await request.json()
+    name = (data.get("name") or "device").strip()[:48]
+    kind = (data.get("kind") or "trusted").strip().lower()
+    try:
+        ttl = _parse_ttl_seconds(data)
+    except Exception:
+        return web.json_response({"error": "bad ttl"}, status=400)
+    by = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(enroll.create_enrollment, name, kind, ttl, by)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+    return web.json_response({"ok": True, "enrollment": res})
+
+
+async def api_enroll_list(request):
+    rows = await asyncio.to_thread(enroll.list_enrollments, int(request.query.get("limit", "50")))
+    return web.json_response({"enrollments": rows})
+
+
+async def api_enroll_approve(request):
+    eid = request.match_info["id"]
+    by = cert_identity(request)
+    try:
+        res = await asyncio.to_thread(enroll.approve, eid, by)
+    except KeyError as e:
+        return web.json_response({"error": str(e)}, status=404)
+    except Exception as e:
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"ok": True, "enrollment": res})
+
+
+async def api_enroll_deny(request):
+    eid = request.match_info["id"]
+    by = cert_identity(request)
+    res = await asyncio.to_thread(enroll.deny, eid, by)
+    if not res:
+        return web.json_response({"error": "not found"}, status=404)
+    return web.json_response({"ok": True, "enrollment": res})
+
+
 # --- cert lifecycle (Day 2 MVP) ---
 
 def _parse_ttl_seconds(data):
@@ -2545,6 +2754,18 @@ def seed_default_servers():
     })
 
 
+PUBLIC_ENROLL_PATHS = {
+    "/e",
+    "/api/enroll/claim",
+    "/api/enroll/status",
+    "/api/enroll/download",
+}
+
+
+def _is_public_enroll_path(path):
+    return path in PUBLIC_ENROLL_PATHS
+
+
 @web.middleware
 async def security_headers(request, handler):
     resp = await handler(request)
@@ -2553,6 +2774,23 @@ async def security_headers(request, handler):
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@web.middleware
+async def mtls_guard(request, handler):
+    path = request.path
+    if _is_public_enroll_path(path):
+        return await handler(request)
+    verify = request.headers.get("X-Client-Verify", "")
+    # Behind nginx we always get X-Client-Verify. Require SUCCESS.
+    if verify and verify != "SUCCESS":
+        return web.json_response({"error": "client certificate required"}, status=403)
+    # If no verify header, only allow loopback (direct local admin/debug).
+    if not verify:
+        peer = request.remote or ""
+        if peer not in ("127.0.0.1", "::1", "localhost"):
+            return web.json_response({"error": "client certificate required"}, status=403)
+    return await handler(request)
 
 
 async def _on_startup(app):
@@ -2572,13 +2810,15 @@ async def _on_cleanup(app):
 def make_app():
     db.init_db()
     certs.init_tables()
+    enroll.init_tables()
     wg.import_existing()
     remediate.init_remediation_tables()
     remediate.seed_whitelist()
     tg.init_tables()
     seed_default_servers()
-    app = web.Application(middlewares=[security_headers])
+    app = web.Application(middlewares=[mtls_guard, security_headers])
     app.router.add_get("/", index)
+    app.router.add_get("/e", api_enroll_page)
     app.router.add_get("/ws/term", ws_term)
     app.router.add_get("/agent/ws", agents.ws_agent)
     app.router.add_get("/api/servers", api_servers)
@@ -2604,6 +2844,13 @@ def make_app():
     app.router.add_post("/api/certs/{id}/revoke", api_certs_revoke)
     app.router.add_post("/api/certs/{id}/reissue", api_certs_reissue)
     app.router.add_get("/api/certs/{id}/p12", api_certs_download)
+    app.router.add_post("/api/enroll/create", api_enroll_create)
+    app.router.add_get("/api/enroll/list", api_enroll_list)
+    app.router.add_post("/api/enroll/{id}/approve", api_enroll_approve)
+    app.router.add_post("/api/enroll/{id}/deny", api_enroll_deny)
+    app.router.add_post("/api/enroll/claim", api_enroll_claim)
+    app.router.add_get("/api/enroll/status", api_enroll_status)
+    app.router.add_get("/api/enroll/download", api_enroll_download)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_get("/api/copy/jobs", api_copy_jobs)
     app.router.add_post("/api/copy/jobs/clear", api_copy_clear)

@@ -1202,6 +1202,76 @@
     openCopy();
   }
 
+  // ---------- Enrollment (Day 3) ----------
+  let enrollPollTimer = null;
+  async function openEnroll(){ $("enrollOverlay").classList.remove('hidden'); await loadEnrollList(); startEnrollPoll(); }
+  function closeEnroll(){ $("enrollOverlay").classList.add('hidden'); stopEnrollPoll(); $("enrollPasswordBox").style.display='none'; focusActiveTerm(); }
+  function startEnrollPoll(){ stopEnrollPoll(); enrollPollTimer = setInterval(() => { if(!$("enrollOverlay").classList.contains('hidden')) loadEnrollList(true); }, 4000); }
+  function stopEnrollPoll(){ if(enrollPollTimer){ clearInterval(enrollPollTimer); enrollPollTimer=null; } }
+  function enrollTtlSeconds(){
+    const val = Number($("enrollTtlVal").value||0), unit = $("enrollTtlUnit").value;
+    return unit==='minutes' ? val*60 : unit==='hours' ? val*3600 : val*86400;
+  }
+  async function loadEnrollList(silent){
+    try{
+      const r = await api('/api/enroll/list?limit=30');
+      const rows = r.enrollments||[];
+      $("enrollList").innerHTML = rows.map(e=>{
+        const st = e.status==='pending' ? '<span class="st-running">pending</span>'
+          : e.status==='approved' ? '<span class="st-done">approved</span>'
+          : e.status==='consumed' ? '<span class="st-done">consumed</span>'
+          : e.status==='denied' ? '<span class="st-error">denied</span>'
+          : '<span class="muted">'+escapeHtml(e.status||'')+'</span>';
+        const kind = e.cert_kind==='trusted' ? '90д' : e.cert_kind==='guest' ? 'гость' : 'rescue';
+        return `<tr>
+          <td><b>${escapeHtml(e.cert_name||'')}</b> <span class="muted">${escapeHtml(kind)}</span><div>${st}</div></td>
+          <td class="muted">${fmtTs(e.created_at)}<div>до ${fmtTs(e.expires_at)}</div></td>
+          <td class="muted" style="font-size:11px">${escapeHtml(e.pc_ip||'—')}</td>
+          <td style="white-space:nowrap">${e.status==='pending'}
+            ? `<button class="btn primary" data-enroll-approve="${e.id}">Подтвердить</button>
+               <button class="btn danger" data-enroll-deny="${e.id}">Отклонить</button>`
+            : ''}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="4" class="muted">Запросов пока нет</td></tr>';
+      $("enrollList").querySelectorAll('[data-enroll-approve]').forEach(btn=>btn.addEventListener('click', async ()=>{
+        // Face ID / Touch ID gate happens on the phone OS when unlocking the browser/PWA;
+        // for WebAuthn assertion see Day 4.
+        try{
+          const r = await api('/api/enroll/'+btn.dataset.enrollApprove+'/approve', {method:'POST'});
+          const c = r.enrollment||{};
+          if(c.p12_password){
+            $("enrollPasswordBox").style.display='block';
+            $("enrollPassword").value = c.p12_password;
+            $("enrollPasswordMeta").textContent = `${c.cert_name} (${c.cert_kind}) serial=${c.cert_serial||''} до ${fmtTs(c.not_after)}`;
+          }
+          $("enrollMsg").textContent = 'Подтверждено — пароль p12 показан на этом устройстве';
+          await loadEnrollList();
+        }catch(e){ $("enrollMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+      }));
+      $("enrollList").querySelectorAll('[data-enroll-deny]').forEach(btn=>btn.addEventListener('click', async ()=>{
+        try{ await api('/api/enroll/'+btn.dataset.enrollDeny+'/deny', {method:'POST'}); await loadEnrollList(); }
+        catch(e){ $("enrollMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+      }));
+    }catch(e){ if(!silent) $("enrollMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+  }
+  async function createEnrollCode(){
+    $("enrollMsg").textContent='Генерирую код...';
+    try{
+      const r = await api('/api/enroll/create',{method:'POST', body: JSON.stringify({
+        name: $("enrollName").value.trim(),
+        kind: $("enrollKind").value,
+        ttl_value: Number($("enrollTtlVal").value||0),
+        ttl_unit: $("enrollTtlUnit").value,
+      })});
+      const e = r.enrollment;
+      $("enrollCodeBox").style.display='block';
+      $("enrollCode").textContent = e.code;
+      $("enrollCodeMeta").textContent = `${e.cert_name} (${e.cert_kind}) · действует до ${fmtTs(e.expires_at)} · URL: ${location.origin}/e`;
+      $("enrollMsg").textContent='Код создан';
+      await loadEnrollList();
+    }catch(e){ $("enrollMsg").textContent='Ошибка: '+(e.data?.error||e.message); }
+  }
+
   // ---------- Certs (Day 2) ----------
   async function openCerts(){ $("certsOverlay").classList.remove('hidden'); await loadCerts(); }
   function closeCerts(){ $("certsOverlay").classList.add('hidden'); $("certIssued").style.display='none'; focusActiveTerm(); }
@@ -2023,7 +2093,7 @@
       try { p.term?.reset(); } catch(e) {}
       try { p.term?.clear(); } catch(e) {}
     });
-    ["paletteOverlay","serversOverlay","certsOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","enrollOverlay","certsOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
       const el = $(id); if (el) el.classList.add('hidden');
     });
     if (document.activeElement?.blur) document.activeElement.blur();
@@ -2207,6 +2277,13 @@
     ['keydown','mousedown','wheel','touchstart'].forEach(ev =>
       document.addEventListener(ev, noteActivity, {passive:true, capture:true}));
 
+    $("btnEnroll").addEventListener('click', openEnroll);
+    $("enrollClose").addEventListener('click', closeEnroll);
+    $("enrollRefresh").addEventListener('click', () => loadEnrollList());
+    $("enrollCreate").addEventListener('click', createEnrollCode);
+    $("enrollCodeCopy").addEventListener('click', async () => { try{ await navigator.clipboard.writeText($("enrollCode").textContent); $("enrollMsg").textContent='Код скопирован'; } catch(e){ $("enrollMsg").textContent='Выделите код вручную'; } });
+    $("enrollPasswordCopy").addEventListener('click', async () => { try{ await navigator.clipboard.writeText($("enrollPassword").value); $("enrollMsg").textContent='Пароль скопирован'; } catch(e){ $("enrollPassword").select(); document.execCommand('copy'); $("enrollMsg").textContent='Пароль скопирован'; } });
+    $("enrollPasswordHide").addEventListener('click', () => { $("enrollPasswordBox").style.display='none'; $("enrollPassword").value=''; });
     $("btnCerts").addEventListener('click', openCerts);
     $("certsClose").addEventListener('click', closeCerts);
     $("certsRefresh").addEventListener('click', loadCerts);
@@ -2323,7 +2400,8 @@
       }
       // Escape closes side/copy/servers when open
       if (e.key === 'Escape') {
-        if (!$("certsOverlay").classList.contains('hidden')) { closeCerts(); e.preventDefault(); }
+        if (!$("enrollOverlay").classList.contains('hidden')) { closeEnroll(); e.preventDefault(); }
+        else if (!$("certsOverlay").classList.contains('hidden')) { closeCerts(); e.preventDefault(); }
         else if (!$("wgOverlay").classList.contains('hidden')) { closeWG(); e.preventDefault(); }
         else if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }
