@@ -277,14 +277,28 @@ refresh(); setInterval(refresh, 4000);
 </script></body></html>"""
 
 
+async def _maybe_seen_bind_cert(request, row):
+    """Recognize the freshly installed phone cert on the bootstrap/status request."""
+    if row["status"] != "pending" or not mtls_ok(request):
+        return row
+    if (cert_serial(request) or "").upper() != (row["phone_cert_serial"] or "").upper():
+        return row
+    new, err = await asyncio.to_thread(enroll.bind_seen_cert,
+                                      request.match_info["token"],
+                                      cert_identity(request), cert_serial(request))
+    return new or row
+
+
 async def bootstrap_page(request):
     token = request.match_info["token"]
     row = enroll.get_bind(token)
     if not row or row["expires_at"] < int(time.time()) or row["status"] in ("consumed", "denied", "expired"):
         return web.Response(text="<!doctype html><meta charset='utf-8'><h2>Ссылка уничтожена сервером</h2><p>Время истекло или привязка завершена. Создайте новый QR в консоли.</p>",
                             content_type="text/html", status=410)
+    row = await _maybe_seen_bind_cert(request, row)
     html = BOOTSTRAP_HTML.replace("__TOKEN__", json.dumps(token)).replace("__RP_ID__", json.dumps(_host(request)))
-    return web.Response(text=html, content_type="text/html", charset="utf-8")
+    return web.Response(text=html, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
 
 
 async def api_bind_status(request):
@@ -297,6 +311,7 @@ async def api_bind_status(request):
         row = enroll.get_bind(token)
     if row["status"] in ("denied", "expired"):
         return web.json_response({"status": row["status"], "expires_at": row["expires_at"]}, status=410)
+    row = await _maybe_seen_bind_cert(request, row)
     out = {
         "status": row["status"], "cert_seen": row["status"] in ("cert_seen", "consumed"),
         "expires_at": row["expires_at"], "name": row["name"],
