@@ -203,7 +203,7 @@ h1{margin:0 0 8px;font-size:21px}p,li{color:#a9bcd2;font-size:14px}ol{padding-le
 <div id="step1">
   <p>1. Скачайте и установите сертификат <span class="big">.p12</span> на смартфон.</p>
   <p>2. <b>Пароль к сертификату показан на экране сервера/консоли</b> — введите его руками на смартфоне (исключает дистанционный вариант: оба устройства перед вами).</p>
-  <p>3. На iOS: «Загрузить профиль» → Настройки → VPN и управление устройствами → установить. На Android: импорт сертификата клиента в хранилище браузера/ОС.</p>
+  <p>3. На iOS: «Загрузить профиль» → Настройки → Основные → VPN и управление устройствами → установить профиль (вводить пароль вручную). Если Safari не предлагает сертификат, включите полное доверие к <b>mc-web-ca</b>: Настройки → Основные → О устройстве → Настройки доверия сертификатам. На Android: импорт сертификата клиента в хранилище браузера/ОС.</p>
   <p>4. После установки нажмите «Проверить сертификат» — страница перезагрузится с вашим новым сертификатом.</p>
   <a id="p12Btn" class="btn primary" href="#">Скачать сертификат (.p12)</a>
   <button class="btn" id="reloadBtn">Проверить сертификат</button>
@@ -317,9 +317,12 @@ async def api_bind_p12(request):
     p12 = row.get("p12_path") or ""
     if not p12 or not os.path.exists(p12):
         return _err("p12 missing", 404)
-    return web.FileResponse(path=p12, headers={
+    resp = web.FileResponse(path=p12, headers={
         "Content-Disposition": f'attachment; filename="{_safe_filename(row["name"])}.p12"'
     })
+    # iOS Safari only offers PKCS#12 as an installable profile with this MIME type
+    resp.content_type = "application/x-pkcs12"
+    return resp
 
 
 def _safe_filename(s):
@@ -769,9 +772,11 @@ async def api_access_p12(request):
     res, err = await asyncio.to_thread(enroll.download_access_p12, token)
     if err:
         return _err(err, 409)
-    return web.FileResponse(path=res["p12_path"], headers={
+    resp = web.FileResponse(path=res["p12_path"], headers={
         "Content-Disposition": f'attachment; filename="{_safe_filename(res["cert_name"])}.p12"'
     })
+    resp.content_type = "application/x-pkcs12"
+    return resp
 
 
 async def _enroll_expiry_watcher(app):

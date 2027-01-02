@@ -1708,9 +1708,11 @@ async def api_certs_download(request):
     p12 = row.get("p12_path") or ""
     if not p12 or not os.path.exists(p12):
         return web.json_response({"error": "p12 file not found"}, status=404)
-    return web.FileResponse(path=p12, headers={
+    resp = web.FileResponse(path=p12, headers={
         "Content-Disposition": f'attachment; filename="{os.path.basename(p12)}"'
     })
+    resp.content_type = "application/x-pkcs12"
+    return resp
 
 
 async def _cert_expiry_watcher(app):
