@@ -37,7 +37,6 @@
           <option value="3600">тишина 60 мин</option>
         </select>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
-        <button class="btn" id="btnEnroll" title="Привязать устройство по одноразовому коду">Привязать</button>
         <button class="btn" id="btnCerts" title="Сертификаты mTLS (выпуск/перевыпуск/отзыв)">Серты</button>
         <button class="btn" id="btnWG" title="Клиенты WireGuard (WG-адреса для машин за NAT)">WG</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
@@ -128,73 +127,6 @@
           </div>
           <div id="srvMsg" class="muted"></div>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Enrollment (Day 3) modal -->
-  <div id="enrollOverlay" class="overlay hidden">
-    <div class="modal wg-modal">
-      <div class="modal-head">
-        <div>
-          <div class="modal-title">Привязка устройства по коду</div>
-          <div class="modal-sub">код → /e на ПК → подтверждение здесь → p12 + пароль только здесь</div>
-        </div>
-        <div class="row">
-          <button class="btn" id="enrollRefresh">Обновить</button>
-          <button class="btn" id="enrollClose">✕</button>
-        </div>
-      </div>
-      <div class="side-body">
-        <div class="wg-add">
-          <div class="form-title">Выдать одноразовый код</div>
-          <div class="row2">
-            <label>Имя устройства<input id="enrollName" class="input" placeholder="my-laptop" /></label>
-            <label>Тип
-              <select id="enrollKind" class="input">
-                <option value="trusted">trusted (90 дней)</option>
-                <option value="guest">guest (1 мин…24 ч)</option>
-                <option value="rescue">rescue (365 дней)</option>
-              </select>
-            </label>
-          </div>
-          <div class="row2">
-            <label>Срок (значение)<input id="enrollTtlVal" class="input" type="number" value="90" min="1" /></label>
-            <label>Единица
-              <select id="enrollTtlUnit" class="input">
-                <option value="days">дней</option>
-                <option value="hours">часов</option>
-                <option value="minutes">минут</option>
-              </select>
-            </label>
-          </div>
-          <div class="form-actions">
-            <button class="btn primary" id="enrollCreate">Создать код</button>
-            <span id="enrollMsg" class="muted"></span>
-          </div>
-        </div>
-        <div id="enrollCodeBox" class="wg-generated" style="display:none">
-          <div class="form-title">Передайте код на целевую машину</div>
-          <div id="enrollCode" class="enroll-code"></div>
-          <div id="enrollCodeMeta" class="muted" style="margin-top:8px"></div>
-          <div class="form-actions">
-            <button class="btn" id="enrollCodeCopy">Скопировать код</button>
-            <span class="muted">Пароль p12 появится здесь после подтверждения</span>
-          </div>
-        </div>
-        <div id="enrollPasswordBox" class="wg-generated" style="display:none">
-          <div class="form-title">Подтверждено — пароль p12 (только на этом устройстве)</div>
-          <div id="enrollPasswordMeta" class="muted" style="margin-bottom:8px"></div>
-          <label>Пароль p12<input id="enrollPassword" class="input" readonly /></label>
-          <div class="form-actions">
-            <button class="btn" id="enrollPasswordCopy">Скопировать пароль</button>
-            <button class="btn" id="enrollPasswordHide">Скрыть</button>
-          </div>
-        </div>
-        <table class="table">
-          <thead><tr><th>Устройство / статус</th><th>Создан / истекает</th><th>ПК</th><th></th></tr></thead>
-          <tbody id="enrollList"></tbody>
-        </table>
       </div>
     </div>
   </div>

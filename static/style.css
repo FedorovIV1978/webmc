@@ -303,4 +303,3 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .wg-config-text { width:100%; min-height:180px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; resize:vertical; }
 .icon-btn { padding: 3px 7px; min-width: 28px; opacity: .75; }
 .icon-btn:hover { opacity: 1; background: #5a2020; border-color: #a04040; }
-.enroll-code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:20px; letter-spacing:2px; padding:10px 12px; background:#09111b; border:1px solid #35506f; border-radius:8px; color:#8be9a8; user-select:all; }
