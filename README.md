@@ -32,13 +32,13 @@
 
 - Backend: Python 3.13 + `aiohttp` + `paramiko` (SSH/SFTP), SQLite, `tmux` на SSH-хостах
 - Frontend: ванильный JS + `xterm.js` + `FitAddon`
-- Доступ: nginx (Let's Encrypt + `ssl_verify_client on` с собственным CA), backend слушает только `127.0.0.1`
+- Доступ: nginx (Let's Encrypt + собственный CA + CRL; все обычные пути требуют `X-Client-Verify = SUCCESS`, исключение — только 3-минутные токен-ссылки `/b/...` и `/a/...`), backend слушает только `127.0.0.1`
 
 ## Быстрое развёртывание (Debian 12/13)
 
 ```bash
 apt-get update
-apt-get install -y python3-aiohttp python3-paramiko python3-ijson nginx certbot openssl tmux
+apt-get install -y python3-aiohttp python3-paramiko python3-cryptography python3-ijson python3-qrcode nginx certbot openssl tmux
 
 mkdir -p /opt/mc-web/{app,static,data,certs,deploy}
 # скопируйте app/, static/, deploy/ из репозитория в /opt/mc-web/
@@ -54,6 +54,7 @@ systemctl daemon-reload && systemctl enable --now mc-web
 #   Домен: cons.example.com, A-запись на этот сервер
 certbot certonly --webroot -w /var/www/html -d cons.example.com -m admin@example.com --agree-tos
 cp deploy/nginx-cons.conf /etc/nginx/sites-available/cons.example.com
+cp deploy/nginx-enroll-proxy.conf /opt/mc-web/nginx-enroll-proxy.conf
 sed -i 's/cons\.example\.com/ваш-домен/g' /etc/nginx/sites-available/cons.example.com
 ln -sf /etc/nginx/sites-available/cons.example.com /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
@@ -166,6 +167,40 @@ curl -sk --cert certs/client.crt --key certs/client.key \
   ```
   Все операции `ca:*` пишутся в журнал аудита. Рекомендуется хранить офлайн-копию `/opt/mc-web/ca/` (на отдельном носителе) и выпускать клиентские сертификаты на 90 дней. При компрометации `ca.key` — `bash deploy/ca-ops.sh reissue-ca` (архивирует старый CA и создаёт новый; все старые клиентские сертификаты перестают работать, требуется перевыпуск).
 
+## Доверенный смартфон и короткоживущие ссылки доступа (Day 3)
+
+Постоянных публичных страниц нет (`/e` не существует). Вся панель закрыта mTLS;
+исключение составляют **только одноразовые ссылки со случайным токеном и TTL 3 минуты**,
+которые создаёт доверенное устройство и которые сервер уничтожает по использовании или таймауту.
+
+1. **Первичная привязка** выполняется в консоли под старым/основным операторским сертификатом
+   (кнопка «Телефон» → «Создать QR»). Сервер выпускает специальный сертификат смартфона
+   (`trusted`, 90 дней), показывает QR на `/b/<token>` (3 минуты) и **выводит пароль `.p12` на экран сервера**.
+   Список операторских отпечатков можно задать через `MCWEB_BOOTSTRAP_CERT_KEYS` (через запятую);
+   при первой привязке текущий сертификат добавляется автоматически.
+2. Смартфон сканирует QR, скачивает и устанавливает `.p12`, **пароль вводится руками** с экрана
+   сервера (оба устройства физически перед оператором — дистанционный вариант исключён).
+   При перезагрузке `/b/<token>` с установленным сертификатом сервер узнаёт телефон по
+   `cert_key` + `serial`, после чего требуется подтверждение **Face ID / отпечатком** (WebAuthn
+   platform authenticator, `userVerification: required`).
+3. Телефон добавляет веб-приложение на экран «Домой» (PWA, `start_url: /phone/s`).
+   **Каждый запуск генерирует новую одноразовую ссылку** `/phone/s/<token>`, привязанную к
+   текущему отпечатку сертификата и вращаемому nonce; повтор ссылки или подмена отпечатка → 403.
+4. Из веб-приложения телефон запрашивает страницу доступа: сервер выдаёт код формата
+   `DrY-3Gu-…` и ссылку `/a/<token>` **на 3 минуты**. Если за это время код не введён,
+   фоновый watcher уничтожает страницу (`status=killed`, 410).
+5. После ввода кода на целевой машине телефон подтверждает выдачу биометрией и выбирает статус:
+   **доверенный ≤ 90 дней** или **гостевой 15 минут … 24 часа**. Пароль `.p12` показывается
+   только на доверенном телефоне / в консоли и вводится руками; скачивание `/a/<token>/p12`
+   одноразовое.
+6. «Отозвать всё» для телефона отзывает его сертификат и **все сертификаты, выданные через его
+   страницы доступа**, обновляет CRL и закрывает активные WebSocket-сессии.
+
+Все события (`enroll:bind-created`, `enroll:phone-cert-seen`, `enroll:device-trusted`,
+`enroll:access-created`, `enroll:access-killed`, `enroll:device-revoked`) пишутся в аудит.
+Переменные окружения: `MCWEB_BIND_TTL`, `MCWEB_ACCESS_TTL` (по умолчанию 180 с),
+`MCWEB_PHONE_LINK_TTL` (600 с), `MCWEB_BOOTSTRAP_CERT_KEYS`, `MCWEB_BASE_URL`.
+
 ## Дорожная карта
 
 - [ ] Двухпанельный файловый режим в стиле Midnight Commander (выбор файлов без ручного ввода путей)
@@ -173,5 +208,6 @@ curl -sk --cert certs/client.crt --key certs/client.key \
 - [x] Сессии, привязанные к сертификату + tmux + автоблокировка при бездействии
 - [x] Аудит уязвимостей по фидам (NVD, Debian/Ubuntu, OSV/GHSA, EPSS, CISA KEV)
 - [x] Режим «Авто по белому списку» с preflight/rollback для обновления пакетов (ручное подтверждение вне белого списка)
+- [x] Привязка доверенного смартфона по QR + WebAuthn (Face ID / отпечаток) + 3-минутные страницы доступа с кодом `DrY-3Gu-…`
 - [ ] Избранные скрипты, теги, проектное редактирование
 - [ ] Подтверждение опасных действий и расширенный аудит

@@ -37,6 +37,7 @@
           <option value="3600">тишина 60 мин</option>
         </select>
         <button class="btn" id="btnPalette" title="Командная палитра (Ctrl+K)">Палитра</button>
+        <button class="btn" id="btnBind" title="Привязать доверенный смартфон по QR (Day 3)">Телефон</button>
         <button class="btn" id="btnCerts" title="Сертификаты mTLS (выпуск/перевыпуск/отзыв)">Серты</button>
         <button class="btn" id="btnWG" title="Клиенты WireGuard (WG-адреса для машин за NAT)">WG</button>
         <button class="btn" id="btnServers" title="Серверы">Серверы</button>
@@ -126,6 +127,62 @@
             <button class="btn" id="srvTest">Проверка SSH</button>
           </div>
           <div id="srvMsg" class="muted"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trusted phone / Day 3 binding modal -->
+  <div id="bindOverlay" class="overlay hidden">
+    <div class="modal wg-modal">
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Доверенный телефон (привязка по QR)</div>
+          <div class="modal-sub">QR → .p12 + пароль с экрана сервера → Face ID / отпечаток → новая ссылка при каждом запуске</div>
+        </div>
+        <div class="row">
+          <button class="btn" id="bindRefresh">Обновить</button>
+          <button class="btn" id="bindClose">✕</button>
+        </div>
+      </div>
+      <div class="side-body">
+        <div class="wg-add">
+          <div class="form-title">1. Создать временную ссылку для смартфона (3 минуты)</div>
+          <div class="row2">
+            <label>Имя устройства<input id="bindName" class="input" placeholder="my-phone" /></label>
+            <span class="muted" style="align-self:end;padding-bottom:10px">Специальный сертификат phone/trusted 90 дней; пароль показан здесь и вводится руками на смартфоне</span>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" id="bindCreate">Создать QR</button>
+            <span id="bindMsg" class="muted"></span>
+          </div>
+        </div>
+        <div id="bindCreated" class="wg-generated" style="display:none">
+          <div class="form-title">2. Отсканируйте QR смартфоном; пароль введите руками</div>
+          <div id="bindQr" class="bind-qr"></div>
+          <div id="bindUrl" class="muted" style="word-break:break-all;margin:8px 0"></div>
+          <label>Пароль к .p12 (показан на сервере, не передаётся в ссылке)
+            <input id="bindPass" class="input" readonly />
+          </label>
+          <div class="form-actions">
+            <button class="btn" id="bindPassCopy">Скопировать пароль</button>
+            <button class="btn danger" id="bindHide">Скрыть</button>
+            <span id="bindTimer" class="warn"></span>
+          </div>
+        </div>
+        <div class="wg-add">
+          <div class="form-title">Доверенные устройства (быстрый отзыв телефона и всех выданных им сертов)</div>
+          <table class="table">
+            <thead><tr><th>Устройство / отпечаток</th><th>Сертификат</th><th>Статус</th><th></th></tr></thead>
+            <tbody id="bindDevices"></tbody>
+          </table>
+        </div>
+        <div class="wg-add">
+          <div class="form-title">Страницы доступа (код DrY-3Gu-…, 3 минуты)</div>
+          <table class="table">
+            <thead><tr><th>Код / статус</th><th>Тип / срок</th><th>IP / время</th></tr></thead>
+            <tbody id="bindAccess"></tbody>
+          </table>
         </div>
       </div>
     </div>

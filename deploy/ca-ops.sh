@@ -135,6 +135,10 @@ case "${1:-status}" in
   revoke)
     FILE="${2:?usage: revoke FILE.crt [REASON]}"
     REASON="${3:-keyCompromise}"
+    case "$REASON" in
+      unspecified|keyCompromise|cACompromise|affiliationChanged|superseded|cessationOfOperation|certificateHold) ;;
+      *) REASON="keyCompromise" ;;
+    esac
     [ -f "$FILE" ] || { echo "Нет файла $FILE"; exit 1; }
     write_conf
     sync_index

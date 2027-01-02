@@ -22,6 +22,8 @@ import remediate
 import telegram as tg
 import wg
 import certs
+import enroll
+import enroll_views as ev
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -2555,29 +2557,64 @@ async def security_headers(request, handler):
     return resp
 
 
+@web.middleware
+async def mtls_guard(request, handler):
+    """Strict mTLS for the entire panel; only short-lived token-scoped links
+    (/b/<token>, /a/<token> and their scoped APIs) are reachable before cert install.
+    """
+    if ev.TOKEN_PUBLIC_RE.match(request.path):
+        return await handler(request)
+    verify = request.headers.get("X-Client-Verify", "")
+    if verify:
+        if verify != "SUCCESS":
+            return web.json_response({"error": "client certificate required"}, status=403)
+    elif (request.remote or "") not in ("127.0.0.1", "::1", "localhost"):
+        return web.json_response({"error": "client certificate required"}, status=403)
+    return await handler(request)
+
+
 async def _on_startup(app):
     app["cert_expiry_task"] = asyncio.create_task(_cert_expiry_watcher(app))
+    app["enroll_expiry_task"] = asyncio.create_task(ev._enroll_expiry_watcher(app))
 
 
 async def _on_cleanup(app):
-    t = app.get("cert_expiry_task")
-    if t:
-        t.cancel()
+    for name in ("cert_expiry_task", "enroll_expiry_task"):
+        t = app.get(name)
+        if t:
+            t.cancel()
+            try:
+                await t
+            except Exception:
+                pass
+
+
+async def api_enroll_device_revoke(request):
+    resp = await ev.api_enroll_device_revoke(request)
+    if resp.status == 200:
         try:
-            await t
+            d = json.loads(resp.text)
+            r = d.get("revoke") or {}
+            await _ws_close_for(cert_key=r.get("phone_cert_key", ""), serial=r.get("phone_serial", ""),
+                                reason="доверенное устройство отозвано")
+            for c in r.get("revoked_certs") or []:
+                await _ws_close_for(cert_key=c.get("cert_key", ""), serial=c.get("serial", ""),
+                                    reason="доверенное устройство отозвано")
         except Exception:
             pass
+    return resp
 
 
 def make_app():
     db.init_db()
     certs.init_tables()
+    enroll.init_tables()
     wg.import_existing()
     remediate.init_remediation_tables()
     remediate.seed_whitelist()
     tg.init_tables()
     seed_default_servers()
-    app = web.Application(middlewares=[security_headers])
+    app = web.Application(middlewares=[mtls_guard, security_headers])
     app.router.add_get("/", index)
     app.router.add_get("/ws/term", ws_term)
     app.router.add_get("/agent/ws", agents.ws_agent)
@@ -2604,6 +2641,32 @@ def make_app():
     app.router.add_post("/api/certs/{id}/revoke", api_certs_revoke)
     app.router.add_post("/api/certs/{id}/reissue", api_certs_reissue)
     app.router.add_get("/api/certs/{id}/p12", api_certs_download)
+    # --- Day 3: trusted-device binding & 3-minute access pages ---
+    app.router.add_get("/api/enroll/state", ev.api_enroll_state)
+    app.router.add_post("/api/enroll/bind", ev.api_enroll_bind_create)
+    app.router.add_post("/api/enroll/bind/{id}/deny", ev.api_enroll_bind_deny)
+    app.router.add_post("/api/enroll/devices/{id}/revoke", api_enroll_device_revoke)
+    app.router.add_get("/api/enroll/access", ev.api_enroll_access_list)
+    app.router.add_get("/b/{token}", ev.bootstrap_page)
+    app.router.add_get("/api/bind/{token}/status", ev.api_bind_status)
+    app.router.add_get("/api/bind/{token}/p12", ev.api_bind_p12)
+    app.router.add_get("/api/bind/{token}/webauthn/options", ev.api_bind_webauthn_options)
+    app.router.add_post("/api/bind/{token}/webauthn/confirm", ev.api_bind_webauthn_confirm)
+    app.router.add_get("/phone/s", ev.phone_link_mint)
+    app.router.add_get("/phone/s/{token}", ev.phone_link_entry)
+    app.router.add_get("/api/phone/link", ev.api_phone_link)
+    app.router.add_get("/manifest.webmanifest", ev.phone_manifest)
+    app.router.add_get("/sw.js", ev.phone_sw)
+    app.router.add_get("/icon.svg", ev.phone_icon)
+    app.router.add_get("/api/phone/state", ev.api_phone_state)
+    app.router.add_post("/api/phone/challenge", ev.api_phone_challenge)
+    app.router.add_post("/api/phone/access", ev.api_phone_access_create)
+    app.router.add_post("/api/phone/access/{id}/approve", ev.api_phone_access_approve)
+    app.router.add_post("/api/phone/access/{id}/kill", ev.api_phone_access_kill)
+    app.router.add_get("/a/{token}", ev.access_page)
+    app.router.add_post("/api/access/{token}/enter", ev.api_access_enter)
+    app.router.add_get("/api/access/{token}/status", ev.api_access_status)
+    app.router.add_get("/api/access/{token}/p12", ev.api_access_p12)
     app.router.add_post("/api/copy", api_copy)
     app.router.add_get("/api/copy/jobs", api_copy_jobs)
     app.router.add_post("/api/copy/jobs/clear", api_copy_clear)

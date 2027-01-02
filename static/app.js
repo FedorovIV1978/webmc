@@ -1202,6 +1202,60 @@
     openCopy();
   }
 
+  // ---------- Trusted phone / Day 3 binding ----------
+  let bindPollTimer = null;
+  async function openBind(){ $("bindOverlay").classList.remove('hidden'); await loadBindState(); startBindPoll(); }
+  function closeBind(){ $("bindOverlay").classList.add('hidden'); stopBindPoll(); focusActiveTerm(); }
+  function startBindPoll(){ stopBindPoll(); bindPollTimer = setInterval(() => { if(!$("bindOverlay").classList.contains('hidden')) loadBindState(true); }, 5000); }
+  function stopBindPoll(){ if(bindPollTimer){ clearInterval(bindPollTimer); bindPollTimer=null; } }
+  async function loadBindState(silent){
+    try{
+      const s = await api('/api/enroll/state');
+      const a = await api('/api/enroll/access');
+      const devs = s.devices||[];
+      $("bindDevices").innerHTML = devs.map(d=>`<tr>
+        <td><b>${escapeHtml(d.name||'')}</b><div class="muted" style="font-family:monospace;font-size:11px">${escapeHtml(d.cert_key||'')} · ${escapeHtml((d.serial||'').slice(0,12))}</div></td>
+        <td class="muted">cert #${d.cert_id||'—'}<div>${fmtTs(d.created_at)}</div></td>
+        <td>${d.status==='active'?'<span class="st-done">active</span>':'<span class="st-error">revoked</span>'}</td>
+        <td>${d.status==='active'?`<button class="btn danger" data-dev-revoke="${d.id}">Отозвать всё</button>`:''}</td>
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">Телефон ещё не привязан</td></tr>';
+      $("bindDevices").querySelectorAll('[data-dev-revoke]').forEach(btn=>btn.addEventListener('click', async ()=>{
+        if(!confirm('Отозвать сертификат телефона и ВСЕ выданные им сертификаты?')) return;
+        try{
+          const r = await api('/api/enroll/devices/'+btn.dataset.devRevoke+'/revoke',{method:'POST'});
+          $("bindMsg").textContent = 'Отозвано сертификатов: '+((r.revoke?.revoked_certs||[]).length);
+          await loadBindState();
+        }catch(e){ $("bindMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+      }));
+      const acc = a.access||[];
+      $("bindAccess").innerHTML = acc.slice(0,15).map(x=>`<tr>
+        <td><span class="code-small">${escapeHtml(x.code||'—')}</span><div class="muted">${escapeHtml(x.status||'')}</div></td>
+        <td class="muted">${escapeHtml(x.cert_kind||'—')} ${x.ttl_seconds?Math.round(x.ttl_seconds/60)+'мин':''}</td>
+        <td class="muted">${escapeHtml(x.client_ip||'—')}<div>${fmtTs(x.created_at)}</div></td>
+      </tr>`).join('') || '<tr><td colspan="3" class="muted">Запросов пока нет</td></tr>';
+      const active = (s.binds||[]).find(b=>b.status==='pending'||b.status==='cert_seen');
+      if(active && active.id !== bindActiveId){
+        bindActiveId = active.id;
+        const left = Math.max(0, active.expires_at - Math.floor(Date.now()/1000));
+        $("bindTimer").textContent = 'QR активен: '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0');
+      } else if(!active){ bindActiveId = null; }
+    }catch(e){ if(!silent) $("bindMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+  }
+  let bindActiveId = null;
+  async function createBindQr(){
+    $("bindMsg").textContent = 'Создаю QR...';
+    try{
+      const r = await api('/api/enroll/bind',{method:'POST',body:JSON.stringify({name:$("bindName").value.trim()||'phone'})});
+      $("bindCreated").style.display='block';
+      $("bindQr").innerHTML = r.qr_svg || '<span class="muted">Модуль qrcode не установлен — откройте ссылку ниже</span>';
+      $("bindUrl").textContent = r.url;
+      $("bindPass").value = r.password || '';
+      $("bindMsg").textContent = 'QR создан (3 минуты). Пароль введите руками на смартфоне.';
+      bindActiveId = null;
+      await loadBindState();
+    }catch(e){ $("bindMsg").textContent = 'Ошибка: '+(e.data?.error||e.message); }
+  }
+
   // ---------- Certs (Day 2) ----------
   async function openCerts(){ $("certsOverlay").classList.remove('hidden'); await loadCerts(); }
   function closeCerts(){ $("certsOverlay").classList.add('hidden'); $("certIssued").style.display='none'; focusActiveTerm(); }
@@ -2023,7 +2077,7 @@
       try { p.term?.reset(); } catch(e) {}
       try { p.term?.clear(); } catch(e) {}
     });
-    ["paletteOverlay","serversOverlay","certsOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
+    ["paletteOverlay","serversOverlay","bindOverlay","certsOverlay","wgOverlay","copyOverlay","sideOverlay","auditOverlay","sessionsOverlay"].forEach(id => {
       const el = $(id); if (el) el.classList.add('hidden');
     });
     if (document.activeElement?.blur) document.activeElement.blur();
@@ -2207,6 +2261,12 @@
     ['keydown','mousedown','wheel','touchstart'].forEach(ev =>
       document.addEventListener(ev, noteActivity, {passive:true, capture:true}));
 
+    $("btnBind").addEventListener('click', openBind);
+    $("bindClose").addEventListener('click', closeBind);
+    $("bindRefresh").addEventListener('click', () => loadBindState());
+    $("bindCreate").addEventListener('click', createBindQr);
+    $("bindHide").addEventListener('click', () => { $("bindCreated").style.display='none'; $("bindPass").value=''; });
+    $("bindPassCopy").addEventListener('click', async () => { try{ await navigator.clipboard.writeText($("bindPass").value); $("bindMsg").textContent='Пароль скопирован'; } catch(e){ $("bindPass").select(); document.execCommand('copy'); $("bindMsg").textContent='Пароль скопирован'; } });
     $("btnCerts").addEventListener('click', openCerts);
     $("certsClose").addEventListener('click', closeCerts);
     $("certsRefresh").addEventListener('click', loadCerts);
@@ -2323,7 +2383,8 @@
       }
       // Escape closes side/copy/servers when open
       if (e.key === 'Escape') {
-        if (!$("certsOverlay").classList.contains('hidden')) { closeCerts(); e.preventDefault(); }
+        if (!$("bindOverlay").classList.contains('hidden')) { closeBind(); e.preventDefault(); }
+        else if (!$("certsOverlay").classList.contains('hidden')) { closeCerts(); e.preventDefault(); }
         else if (!$("wgOverlay").classList.contains('hidden')) { closeWG(); e.preventDefault(); }
         else if (!$("copyOverlay").classList.contains('hidden')) { closeCopy(); e.preventDefault(); }
         else if (!$("sideOverlay").classList.contains('hidden')) { closeSide(); e.preventDefault(); }

@@ -10,6 +10,7 @@ import shlex
 import sqlite3
 import hashlib
 import subprocess
+import threading
 from datetime import datetime, timedelta, timezone
 
 import db
@@ -104,9 +105,12 @@ def _parse_cert_meta(crt_path):
 
 
 def _cert_key_for(serial, issuer_dn):
-    # best-effort; real key is sha256(header_issuer|header_serial)[:16] from nginx
-    # we store serial prominently and also compute a candidate key from openssl issuer.
-    raw = (issuer_dn or "") + "|" + (serial or "")
+    # nginx $ssl_client_i_dn uses reversed, comma-separated RDNs without spaces
+    # (e.g. "O=mc-web,CN=mc-web-ca"), while openssl -issuer prints
+    # "CN=mc-web-ca, O=mc-web". Normalize to nginx form so cert_key == cert_identity().
+    parts = [p.strip() for p in (issuer_dn or "").split(",") if p.strip()]
+    norm = ",".join(reversed(parts)) if parts else ""
+    raw = norm + "|" + (serial or "")
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -176,8 +180,9 @@ def issue_cert(name, kind="guest", ttl_seconds=3600, issued_by="", revoke_old_id
     _run("openssl", "genrsa", "-out", key, "2048")
     _run("openssl", "req", "-new", "-key", key, "-subj", f"/CN={cn}/O=mc-web", "-out", csr)
     # use openssl ca so index/crl stay consistent
-    _run("openssl", "ca", "-batch", "-config", CNF, "-in", csr, "-out", crt,
-         "-enddate", enddate, "-notext")
+    with _CA_LOCK:
+        _run("openssl", "ca", "-batch", "-config", CNF, "-in", csr, "-out", crt,
+             "-enddate", enddate, "-notext")
     passwd = _run("openssl", "rand", "-base64", "18").stdout.strip()
     # make password URL/file friendly
     passwd = "".join(c for c in passwd if c.isalnum())[:16] or "change-me-now"
@@ -218,39 +223,48 @@ def issue_cert(name, kind="guest", ttl_seconds=3600, issued_by="", revoke_old_id
     }
 
 
+# OpenSSL 3.5 `ca -crl_reason` accepts this subset; anything else maps to keyCompromise.
+CRL_REASONS = {
+    "unspecified", "keyCompromise", "cACompromise", "affiliationChanged",
+    "superseded", "cessationOfOperation", "certificateHold",
+}
+_CA_LOCK = threading.Lock()
+
+
 def revoke_cert(cert_id, reason="keyCompromise", issued_by="", replaced_by=None):
     row = get_cert(cert_id)
     if not row:
         raise KeyError("сертификат не найден")
     if row["status"] == "revoked":
         return row
+    crl_reason = reason if reason in CRL_REASONS else "keyCompromise"
     crt = row.get("crt_path") or ""
     if not crt or not os.path.exists(crt):
-        # try by serial in index; still mark DB
         conn = db.get_conn()
         conn.execute("UPDATE certs SET status='revoked', revoked_at=?, revoke_reason=?, replaced_by=? WHERE id=?",
                      (int(time.time()), reason, replaced_by, int(cert_id)))
         conn.commit(); conn.close()
         return get_cert(cert_id)
 
-    _ensure_ca()
-    # sync index then revoke + regen CRL + reload nginx
-    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "ca-ops.sh")
-    # call ca-ops.sh revoke (it does sync_index + revoke + crl + nginx reload + audit)
-    r = _run("bash", script, "revoke", crt, reason, check=False)
-    if r.returncode != 0:
-        # fallback: try direct openssl
-        _run("openssl", "ca", "-config", CNF, "-revoke", crt, "-crl_reason", reason, check=False)
-        _run("openssl", "ca", "-gencrl", "-config", CNF, "-out", CRL + ".tmp", check=True)
-        os.replace(CRL + ".tmp", CRL)
-        os.chmod(CRL, 0o644)
-        _run("nginx", "-t", check=False)
-        _run("systemctl", "reload", "nginx", check=False)
+    with _CA_LOCK:
+        _ensure_ca()
+        # sync index then revoke + regen CRL + reload nginx
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "ca-ops.sh")
+        # call ca-ops.sh revoke (it does sync_index + revoke + crl + nginx reload + audit)
+        r = _run("bash", script, "revoke", crt, crl_reason, check=False)
+        if r.returncode != 0:
+            # fallback: try direct openssl
+            _run("openssl", "ca", "-config", CNF, "-revoke", crt, "-crl_reason", crl_reason, check=False)
+            _run("openssl", "ca", "-gencrl", "-config", CNF, "-out", CRL + ".tmp", check=True)
+            os.replace(CRL + ".tmp", CRL)
+            os.chmod(CRL, 0o644)
+            _run("nginx", "-t", check=False)
+            _run("systemctl", "reload", "nginx", check=False)
 
-    conn = db.get_conn()
-    conn.execute("UPDATE certs SET status='revoked', revoked_at=?, revoke_reason=?, replaced_by=? WHERE id=?",
-                 (int(time.time()), reason, replaced_by, int(cert_id)))
-    conn.commit(); conn.close()
+        conn = db.get_conn()
+        conn.execute("UPDATE certs SET status='revoked', revoked_at=?, revoke_reason=?, replaced_by=? WHERE id=?",
+                     (int(time.time()), reason, replaced_by, int(cert_id)))
+        conn.commit(); conn.close()
     db.audit(0, "ca", "ca:revoked", f"{row.get('name','')} serial={row.get('serial','')} reason={reason}", issued_by or "")
     return get_cert(cert_id)
 
